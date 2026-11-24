@@ -63,9 +63,9 @@
 #define VX_CSR_CTA_LMEM_ADDR   0xCDF   /* shared-memory base for this CTA  */
 #define VX_CSR_THREAD_ID       0xCC0   /* SIMD lane id (0..NUM_THREADS-1)  */
 #define VX_CSR_WARP_ID         0xCC1   /* warp id within the core          */
+#define VX_CSR_MHARTID         0xF14  /* device-wide physical thread id  */
 #define VX_CSR_CORE_ID         0xCC2
 #define VX_CSR_NUM_THREADS     0xFC0   /* threads per warp                 */
-#define VX_CSR_NUM_WARPS       0xFC1
 
 /* RISC-V custom-0 opcode -- vx_barrier lives here (custom-1 is graphics). */
 #define VP_RISCV_CUSTOM0       11
@@ -172,6 +172,7 @@ struct vp_tr {
    LLVMValueRef   lmem_base;    /* compute: shared-memory base (CTA LMEM) */
    /* Compute scratch uses dispatch-owned global memory; graphics uses allocas. */
    unsigned       scratch_size;
+   const shader_info *shader_info;
    unsigned       trace_spill_offset;
    LLVMValueRef   scratch_base; /* iptr addr of the scratch alloca, or NULL */
    LLVMBasicBlockRef entry;     /* function entry block (alloca home) */
@@ -1713,7 +1714,6 @@ static LLVMValueRef emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene,
                                       LLVMValueRef flags_cull,
                                       LLVMValueRef ray[8], LLVMValueRef root,
                                       LLVMValueRef bytes);
-static LLVMValueRef emit_vx_rt_wait(struct vp_tr *t, LLVMValueRef handle);
 static LLVMValueRef emit_rt_control(struct vp_tr *t, unsigned operation,
                                     LLVMValueRef handle, LLVMValueRef action);
 static void emit_rt_set(struct vp_tr *t, unsigned slot, LLVMValueRef value);
@@ -1832,13 +1832,7 @@ emit_scratch_base(struct vp_tr *t)
       LLVMValueRef ptr = LLVMBuildGEP2(t->b, t->i64, t->arg, &index, 1, "");
       LLVMValueRef base = LLVMBuildIntCast2(t->b,
          LLVMBuildLoad2(t->b, t->i64, ptr, "scratch_base"), t->iptr, false, "");
-      LLVMValueRef warp = LLVMBuildAdd(t->b,
-         LLVMBuildMul(t->b, emit_csr_read(t, VX_CSR_CORE_ID, "core"),
-            emit_csr_read(t, VX_CSR_NUM_WARPS, "warps"), ""),
-         emit_csr_read(t, VX_CSR_WARP_ID, "warp"), "");
-      LLVMValueRef thread = LLVMBuildAdd(t->b,
-         LLVMBuildMul(t->b, warp, emit_csr_read(t, VX_CSR_NUM_THREADS, "lanes"), ""),
-         emit_csr_read(t, VX_CSR_THREAD_ID, "lane"), "");
+      LLVMValueRef thread = emit_csr_read(t, VX_CSR_MHARTID, "hart");
       LLVMValueRef stride_index = LLVMConstInt(t->i32, VP_ARG_SCRATCH_STRIDE, false);
       LLVMValueRef stride_ptr = LLVMBuildGEP2(t->b, t->i64, t->arg, &stride_index, 1, "");
       LLVMValueRef stride = LLVMBuildIntCast2(t->b,
@@ -2676,25 +2670,26 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       ssa_set(t, in->def.index, 0, r);
       break;
    }
-   /* Flat CTA-linear lane id = warp_id * NT + lane (one CTA per core, so the
-    * warp id within the core is the warp id within the workgroup). */
    case nir_intrinsic_load_local_invocation_index: {
-      /* gl_LocalInvocationIndex is the row-major linearization of the 3D local
-       * invocation id over the workgroup size (Vulkan spec):
-       *   (z*dimY + y)*dimX + x.
-       * Derive it from the CTA-local thread id + block dims — NOT warp_id*NT+tid,
-       * which uses the PHYSICAL warp id (VX_CSR_WARP_ID) and is wrong whenever a
-       * CTA lands on a nonzero physical warp (e.g. single-thread workgroups on
-       * later warps read warp_id>0 → index = warp_id*NT instead of 0). */
-      LLVMValueRef x  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X,     "ltx");
-      LLVMValueRef y  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 1, "lty");
-      LLVMValueRef z  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 2, "ltz");
-      LLVMValueRef dx = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X,     "bdx");
-      LLVMValueRef dy = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X + 1, "bdy");
-      LLVMValueRef idx = LLVMBuildAdd(t->b,
-         LLVMBuildMul(t->b,
-            LLVMBuildAdd(t->b, LLVMBuildMul(t->b, z, dy, ""), y, ""), dx, ""),
-         x, "lii");
+      /* Flatten (x, y, z) in workgroup order. Fixed unit dimensions
+       * contribute zero, so a one-dimensional group reads only local X. */
+      const uint16_t *size = t->shader_info->workgroup_size;
+      const bool fixed = !t->shader_info->workgroup_size_variable;
+      LLVMValueRef idx = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, "ltx");
+      if (!fixed || size[1] > 1 || size[2] > 1) {
+         LLVMValueRef dx = fixed ? LLVMConstInt(t->i32, size[0], false)
+                                 : emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X, "bdx");
+         LLVMValueRef yz = (!fixed || size[1] > 1)
+            ? emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 1, "lty")
+            : LLVMConstInt(t->i32, 0, false);
+         if (!fixed || size[2] > 1) {
+            LLVMValueRef z = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 2, "ltz");
+            LLVMValueRef dy = fixed ? LLVMConstInt(t->i32, size[1], false)
+                                    : emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X + 1, "bdy");
+            yz = LLVMBuildAdd(t->b, yz, LLVMBuildMul(t->b, z, dy, ""), "");
+         }
+         idx = LLVMBuildAdd(t->b, idx, LLVMBuildMul(t->b, yz, dx, ""), "lii");
+      }
       ssa_set(t, in->def.index, 0, idx);
       break;
    }
@@ -2775,12 +2770,12 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_vortex_rt_wait: {
       LLVMValueRef h = ssa_get(t, in->src[0].ssa->index, 0);
-      ssa_set(t, in->def.index, 0, emit_vx_rt_wait(t, h));
+      ssa_set(t, in->def.index, 0, emit_rt_control(t, 1, h, NULL));
       break;
    }
    case nir_intrinsic_vortex_rt_event_wait: {
       ssa_set(t, in->def.index, 0, emit_rt_control(t, 2,
-         ssa_get(t, in->src[0].ssa->index, 0), LLVMConstInt(t->i32, 0, false)));
+         ssa_get(t, in->src[0].ssa->index, 0), NULL));
       break;
    }
    case nir_intrinsic_vortex_rt_action:
@@ -3438,16 +3433,18 @@ static LLVMValueRef
 emit_rt_control(struct vp_tr *t, unsigned operation, LLVMValueRef handle, LLVMValueRef action)
 {
    char assembly[64];
-   snprintf(assembly, sizeof assembly, ".insn r 43, 7, %u, $0, $1, $2", operation);
-   /* Traversal can access the context/spill range supplied through the RT
-    * window. The scalar handle does not describe those memory effects to LLVM. */
-   const char *constraints = "=r,r,r,~{memory}";
+   /* WAIT and EVENT_WAIT only read the handle. Only a candidate action has
+    * an rs2 operand that can carry a register-extension prefix. */
+   snprintf(assembly, sizeof assembly, ".insn r 43, 7, %u, $0, $1, %s",
+            operation, action ? "$2" : "x0");
+   const char *constraints = action ? "=r,r,r,~{memory}" : "=r,r,~{memory}";
+   unsigned count = action ? 2 : 1;
    LLVMTypeRef args[2] = {t->i32, t->i32};
-   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 2, false);
+   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, count, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, assembly, strlen(assembly),
       constraints, strlen(constraints), true, false, LLVMInlineAsmDialectATT, false);
    LLVMValueRef values[2] = {handle, action};
-   return LLVMBuildCall2(t->b, fnty, ia, values, 2, "rtcontrol");
+   return LLVMBuildCall2(t->b, fnty, ia, values, count, "rtcontrol");
 }
 
 static void
@@ -3466,20 +3463,6 @@ emit_rt_set(struct vp_tr *t, unsigned slot, LLVMValueRef value)
 /* vx_rt_wait: rd = status <- wait(rs1 = handle). Single-op block (funct3=7,
  * funct2=1); it parks/revives like the regfile WAIT so it survives a callback
  * trap. The hit-window reads (vortex_rt_get/GETW) chain on the returned status. */
-static LLVMValueRef
-emit_vx_rt_wait(struct vp_tr *t, LLVMValueRef handle)
-{
-   const char *s = ".insn r 43, 7, 1, $0, $1, x0";
-   LLVMTypeRef args[1] = { t->i32 };
-   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 1, false);
-   const char *constraints = "=r,r,~{memory}";
-   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), constraints, strlen(constraints),
-                                      /*HasSideEffects*/ true, false,
-                                      LLVMInlineAsmDialectATT, false);
-   LLVMValueRef a[1] = { handle };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 1, "rtwait");
-}
-
 /* vx_rt_cb_ret: release the parked context with rs1 = action. No result. */
 static void
 emit_vx_rt_cb_ret(struct vp_tr *t, LLVMValueRef action)
@@ -6485,7 +6468,7 @@ vp_nir_to_llvm(const struct vp_compiler_target *gpu, struct nir_shader *nir, cha
    }
 
 #endif
-   struct vp_tr t = { .gpu = gpu };
+   struct vp_tr t = { .gpu = gpu, .shader_info = &nir->info };
    t.preserve_fp32_denorms = nir_is_denorm_preserve(
       nir->info.float_controls_execution_mode, 32);
    t.ok    = true;

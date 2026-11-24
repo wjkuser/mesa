@@ -70,8 +70,8 @@ static const unsigned hit_slots[] = {
 
 /* Decode the tagged triangle reference in SM code. Large IDs use an ID-word
  * pointer in the project's BVH layout; procedural IDs already came from SM. */
-nir_def *
-vp_nir_decode_primitive(nir_builder *b, nir_def *reference, nir_def *is_procedural)
+static nir_def *
+decode_primitive(nir_builder *b, nir_def *reference, nir_def *is_procedural)
 {
    nir_push_if(b, is_procedural);
    nir_def *procedural = reference;
@@ -90,8 +90,8 @@ vp_nir_decode_primitive(nir_builder *b, nir_def *reference, nir_def *is_procedur
    return nir_if_phi(b, procedural, triangle);
 }
 
-nir_def *
-vp_nir_decode_geometry(nir_builder *b, nir_def *reference, nir_def *is_procedural)
+static nir_def *
+decode_geometry(nir_builder *b, nir_def *reference, nir_def *is_procedural)
 {
    nir_push_if(b, is_procedural);
    nir_def *procedural = reference;
@@ -140,9 +140,9 @@ snapshot(nir_builder *b, nir_deref_instr *state, unsigned bank,
          : nir_vortex_rt_get(b, 32, token, .base = slot);
       if (slot == VX_RT_HIT_T) value = nir_iand_imm(b, value, 0x7fffffff);
       if (slot == VX_RT_HIT_PRIMITIVE_ID)
-         value = vp_nir_decode_primitive(b, value, is_procedural);
+         value = decode_primitive(b, value, is_procedural);
       if (slot == VX_RT_HIT_GEOMETRY_INDEX)
-         value = vp_nir_decode_geometry(b, value, is_procedural);
+         value = decode_geometry(b, value, is_procedural);
       store(b, state, bank + slot, value);
    }
    if (committed_registers) nir_pop_if(b, NULL);

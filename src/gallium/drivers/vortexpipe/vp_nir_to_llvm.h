@@ -25,14 +25,6 @@ bool vp_rt_flags_have_mask(struct LLVMOpaqueModule *module, struct LLVMOpaqueVal
                            uint32_t mask);
 void vp_lower_rt_resume_loops(struct LLVMOpaqueModule *module);
 
-/* Decode the tagged RT triangle reference on the shader execution path. */
-struct nir_def *vp_nir_decode_primitive(struct nir_builder *b,
-                                       struct nir_def *reference,
-                                       struct nir_def *is_procedural);
-struct nir_def *vp_nir_decode_geometry(struct nir_builder *b,
-                                      struct nir_def *reference,
-                                      struct nir_def *is_procedural);
-
 /* Vertex-shader output layout. vortexpipe's VS kernel
  * writes one record per vertex into a device buffer; the draw
  * integration reads it back with this layout. All sizes in bytes.
