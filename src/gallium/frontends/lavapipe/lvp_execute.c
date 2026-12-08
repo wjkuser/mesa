@@ -38,6 +38,7 @@
 #include "util/u_sampler.h"
 #include "util/box.h"
 #include "util/u_inlines.h"
+#include "util/log.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
@@ -4710,15 +4711,10 @@ handle_fill_buffer_addr(struct vk_cmd_queue_entry *cmd, struct rendering_state *
 }
 
 static void
-handle_encode_as(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
+handle_build_as(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 {
-   struct lvp_cmd_encode_as *encode = cmd->driver_data;
-
    finish_fence(state);
-
-   lvp_encode_as(encode->dst, encode->intermediate_as_addr,
-                 encode->intermediate_header_addr, encode->leaf_count,
-                 encode->geometry_type);
+   lvp_build_as(cmd->driver_data);
 }
 
 static void
@@ -4913,8 +4909,8 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
             handle_dispatch_unaligned(cmd, state);
          } else if (type == LVP_CMD_FILL_BUFFER_ADDR) {
             handle_fill_buffer_addr(cmd, state);
-         } else if (type == LVP_CMD_ENCODE_AS) {
-            handle_encode_as(cmd, state);
+         } else if (type == LVP_CMD_BUILD_AS) {
+            handle_build_as(cmd, state);
          } else if (type == LVP_CMD_SAVE_STATE) {
             handle_save_state(cmd, state);
          } else if (type == LVP_CMD_RESTORE_STATE) {

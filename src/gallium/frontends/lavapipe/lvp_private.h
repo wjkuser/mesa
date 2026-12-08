@@ -226,9 +226,6 @@ struct lvp_device {
    uint32_t group_handle_alloc;
 
    struct vk_meta_device meta;
-   radix_sort_vk_t *radix_sort;
-   simple_mtx_t radix_sort_lock;
-   struct vk_acceleration_structure_build_args accel_struct_args;
 };
 
 void lvp_device_get_cache_uuid(void *uuid);
@@ -836,24 +833,28 @@ struct lvp_cmd_fill_buffer_addr {
    uint32_t data;
 };
 
-void
-lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediate_as_addr,
-              VkDeviceAddress intermediate_header_addr, uint32_t leaf_count,
-              VkGeometryTypeKHR geometry_type);
-
-struct lvp_cmd_encode_as {
-   struct vk_acceleration_structure *dst;
-   VkDeviceAddress intermediate_as_addr;
-   VkDeviceAddress intermediate_header_addr;
-   uint32_t leaf_count;
-   VkGeometryTypeKHR geometry_type;
+struct lvp_build_geometry {
+   struct vk_bvh_geometry_data data;
+   uint32_t primitive_count;
 };
+
+struct lvp_cmd_build_as {
+   struct vk_acceleration_structure *dst;
+   VkDeviceAddress scratch;
+   VkGeometryTypeKHR geometry_type;
+   uint32_t leaf_count;
+   uint32_t geometry_count;
+   struct lvp_build_geometry geometries[];
+};
+
+void
+lvp_build_as(const struct lvp_cmd_build_as *build);
 
 enum {
    LVP_CMD_WRITE_BUFFER_CP = VK_CMD_TYPE_COUNT,
    LVP_CMD_DISPATCH_UNALIGNED,
    LVP_CMD_FILL_BUFFER_ADDR,
-   LVP_CMD_ENCODE_AS,
+   LVP_CMD_BUILD_AS,
    LVP_CMD_SAVE_STATE,
    LVP_CMD_RESTORE_STATE,
 };
