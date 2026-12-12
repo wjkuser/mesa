@@ -33,6 +33,7 @@ struct vp_context {
                                        const struct pipe_sampler_state *);
    struct hash_table *texture_functions;
    unsigned launches;
+   bool transfer_pending;
 };
 
 #endif

@@ -902,6 +902,8 @@ lvp_build_as(const struct lvp_cmd_build_as *build)
       .ir_internal_node_count = bvh.box_count,
    };
    lvp_encode_as(build->dst, ir, &header, active, build->geometry_type, &scratch);
+   struct lvp_bvh_header *encoded = (void *)(uintptr_t)vk_acceleration_structure_get_va(build->dst);
+   encoded->build_flags = build->flags;
 }
 
 static void
@@ -931,6 +933,7 @@ lvp_enqueue_build_as(VkCommandBuffer commandBuffer,
    }
 
    cmd->dst = dst;
+   cmd->flags = info->flags;
    cmd->scratch = info->scratchData.deviceAddress;
    cmd->geometry_type = vk_get_as_geometry_type(info);
    cmd->geometry_count = info->geometryCount;

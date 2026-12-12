@@ -71,8 +71,7 @@ struct lvp_bvh_header {
    uint32_t serialization_size;
    uint32_t instance_count;
    uint32_t leaf_nodes_offset;
-
-   uint32_t padding;
+   uint32_t build_flags;
 };
 
 /* The root node is the first node after the header. */

@@ -967,6 +967,48 @@ lvp_trace_can_exit_loop(nir_block *call, nir_cf_node *loop)
    return found;
 }
 
+/* Raygen prepares the origin and unnormalized direction before testing
+ * the trace loop. Leave normalization and the trace itself conditional. */
+static bool
+lvp_keep_ray_inputs(nir_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_RAYGEN)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_trace_ray)
+            continue;
+         nir_cf_node *loop = block->cf_node.parent;
+         while (loop && loop->type != nir_cf_node_loop)
+            loop = loop->parent;
+         if (!loop)
+            continue;
+         nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(loop));
+         nir_builder b = nir_builder_at(nir_after_block(pre));
+         nir_intrinsic_instr *trace = nir_instr_as_intrinsic(instr);
+         for (unsigned arg = 6; arg <= 8; arg += 2) {
+            for (unsigned i = 0; i < 3; ++i) {
+               nir_scalar s = nir_scalar_resolved(trace->src[arg].ssa, i);
+               if (arg == 8 && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fdiv) {
+                  nir_scalar d = nir_scalar_chase_alu_src(s, 1);
+                  if (nir_scalar_is_alu(d) && nir_scalar_alu_op(d) == nir_op_fsqrt)
+                     s = nir_scalar_chase_alu_src(s, 0);
+               }
+               if (!nir_scalar_is_alu(s) || s.def->bit_size != 32 ||
+                   s.def->parent_instr->block != pre)
+                  continue;
+               nir_use(&b, nir_channel(&b, s.def, s.comp));
+               progress = true;
+            }
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* Preserve the loop instance that owns each returning lane. An outer
  * iteration can reach the same static trace again, or issue another
  * trace of its own, before all lanes finish the inner loop. */
@@ -2616,6 +2658,7 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       NIR_PASS_V(callable->stage, nir_opt_dce);
       callable->spill_base = callable->stage->scratch_size;
 #ifdef VP_HACKRTCORE
+      NIR_PASS(_, callable->stage, lvp_keep_ray_inputs);
       if (!callable->structured)
 #endif
          nir_lower_shader_calls(callable->stage, &options, &callable->resumes,

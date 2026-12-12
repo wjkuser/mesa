@@ -175,6 +175,13 @@ static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *
       pipe_buffer_read(pipe, info->indirect, info->indirect_offset, sizeof(grid), grid);
    if (!grid[0] || !grid[1] || !grid[2])
       return;
+   if (ctx->transfer_pending) {
+      /* The compute transfer probe measures dispatches without a raygen
+       * pipeline. A raygen launch after readback refetches from L2. */
+      if (vx_dcr_write(ctx->dev, VX_DCR_BASE_CACHE_FLUSH, info->raygen ? 3 : 1) != 0)
+         abort();
+      ctx->transfer_pending = false;
+   }
    struct pipe_transfer *maps[VP_MAX_CBUFS] = { 0 };
    struct vp_const_buffer cbufs[VP_MAX_CBUFS] = { 0 };
    for (unsigned i = 0; i < VP_MAX_CBUFS; i++) {
@@ -233,8 +240,7 @@ static void copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
 {
    struct vp_context *ctx = vp_reg_get(pipe);
    ctx->lp_resource_copy_region(pipe, dst, level, x, y, z, src, src_level, box);
-   if (ctx->dev && vx_dcr_write(ctx->dev, VX_DCR_BASE_CACHE_FLUSH, 1) != 0)
-      abort();
+   ctx->transfer_pending = true;
 }
 
 static void clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
@@ -242,8 +248,7 @@ static void clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
 {
    struct vp_context *ctx = vp_reg_get(pipe);
    ctx->lp_clear_buffer(pipe, res, offset, size, value, value_size);
-   if (ctx->dev && vx_dcr_write(ctx->dev, VX_DCR_BASE_CACHE_FLUSH, 1) != 0)
-      abort();
+   ctx->transfer_pending = true;
 }
 
 static uint64_t create_texture_handle(struct pipe_context *pipe,

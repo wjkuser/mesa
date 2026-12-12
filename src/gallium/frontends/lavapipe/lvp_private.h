@@ -840,6 +840,7 @@ struct lvp_build_geometry {
 
 struct lvp_cmd_build_as {
    struct vk_acceleration_structure *dst;
+   VkBuildAccelerationStructureFlagsKHR flags;
    VkDeviceAddress scratch;
    VkGeometryTypeKHR geometry_type;
    uint32_t leaf_count;

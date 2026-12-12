@@ -547,6 +547,7 @@ static void handle_ray_tracing_pipeline(struct vk_cmd_queue_entry *cmd,
       state->pcbuf_dirty[MESA_SHADER_RAYGEN] = false;
 
    state->trace_rays_info.block[0] = shader->pipeline_nir->nir->info.workgroup_size[0];
+   state->trace_rays_info.raygen = true;
    state->trace_rays_info.block[1] = shader->pipeline_nir->nir->info.workgroup_size[1];
    state->trace_rays_info.block[2] = shader->pipeline_nir->nir->info.workgroup_size[2];
 }

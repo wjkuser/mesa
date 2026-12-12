@@ -2707,6 +2707,21 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       if (nir_intrinsic_execution_scope(in) != SCOPE_NONE)
          emit_vx_barrier(t);
       break;
+#ifdef VP_HACKRTCORE
+   case nir_intrinsic_use: {
+      /* Preserve ray component availability without emitting a device op. */
+      if (in->src[0].ssa->bit_size != 32 || in->src[0].ssa->num_components != 1) {
+         t->ok = false;
+         break;
+      }
+      LLVMTypeRef ty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), &t->f32, 1, false);
+      LLVMValueRef use = LLVMGetInlineAsm(ty, "", 0, "f", 1, true, false,
+                                          LLVMInlineAsmDialectATT, false);
+      LLVMValueRef value = as_float(t, intr_src(t, in, 0), 32);
+      LLVMBuildCall2(t->b, ty, use, &value, 1, "");
+      break;
+   }
+#endif
    /* deref load/store: the deref operand is an iptr byte address; each
     * component is a separate scalar load/store, width from bit size. */
    case nir_intrinsic_load_deref: {
@@ -6812,8 +6827,12 @@ allocated_trace_spill:
 
    char *err = NULL;
 #ifdef VP_HACKRTCORE
-   if (t.ok && has_pipeline_trace)
+   if (t.ok && has_pipeline_trace) {
+      const char *attr = "vortex-rt-pipeline";
+      LLVMAddAttributeAtIndex(kfn, LLVMAttributeFunctionIndex,
+         LLVMCreateStringAttribute(t.ctx, attr, strlen(attr), "", 0));
       vp_lower_rt_resume_loops(t.mod);
+   }
 #endif
    bool ok = t.ok &&
              LLVMVerifyModule(t.mod, LLVMReturnStatusAction, &err) == 0;

@@ -64,7 +64,10 @@ public:
          memcpy(&bh, b.payload.data(), sizeof(bh));
          return std::pair(ah.geometry_index, ah.prim_base) < std::pair(bh.geometry_index, bh.prim_base);
       });
-      uint32_t root = vortex::raytrace::append_bvh(primitives, layout, bytes);
+      const auto flags = static_cast<const lvp_bvh_header *>(base)->build_flags;
+      const bool static_fast_trace = (flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) &&
+                                     !(flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
+      uint32_t root = vortex::raytrace::append_bvh(primitives, layout, bytes, {}, static_fast_trace);
       if (root == UINT32_MAX)
          throw std::runtime_error("RTU BVH exceeds leaf address range");
       return root;
