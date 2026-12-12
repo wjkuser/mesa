@@ -933,6 +933,230 @@ struct lvp_ray_tracing_pipeline_compiler {
 };
 
 #ifdef VP_HACKRTCORE
+/* A lane returning from a trace can be ready for the next outer iteration
+ * while its neighbours are still in the inner loop. Keep the loop state
+ * per lane, but rendezvous at a single trace instruction. Zero means normal
+ * execution. Other PCs name the site immediately preceding the continuation.
+ * Each ancestor contains a contiguous interval of sites in source order. */
+struct lvp_suspend {
+   nir_def *pc;
+   nir_def *args[11];
+   struct hash_table *sites;
+   struct hash_table *ends;
+};
+
+/* Guard the straight-line region before a marker or a nested scope.
+ * Returning from a marker yields to the common trace in the outer loop. */
+static void
+lvp_guard_region(nir_builder *b, struct lvp_suspend *s, nir_cursor start,
+                 nir_cf_node *end, nir_instr *condition)
+{
+   nir_cf_list part;
+   nir_cursor stop = condition ? nir_before_instr(condition) : nir_before_cf_node(end);
+   b->cursor = nir_cf_extract(&part, start, stop);
+   nir_push_if(b, nir_ieq_imm(b, nir_load_reg(b, s->pc), 0));
+   b->cursor = nir_cf_reinsert(&part, b->cursor);
+   if (_mesa_hash_table_search(s->sites, end))
+      nir_jump(b, nir_jump_return);
+   nir_pop_if(b, NULL);
+}
+
+static void
+lvp_resume_list(nir_builder *b, struct lvp_suspend *s, struct exec_list *list)
+{
+   /* Entries delimit the regions which can be skipped when resuming. */
+   nir_cf_node *end = NULL;
+   nir_instr *condition = NULL;
+   for (nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_tail(list), node); node;) {
+      nir_cf_node *prev = nir_cf_node_prev(node);
+      struct hash_entry *e = _mesa_hash_table_search(s->ends, node);
+      if (e) {
+         if (end)
+            lvp_guard_region(b, s, nir_after_cf_node(node), end, condition);
+         condition = NULL;
+         uintptr_t last = (uintptr_t)e->data;
+         struct hash_entry *site = _mesa_hash_table_search(s->sites, node);
+         if (site) {
+            nir_intrinsic_instr *trace = site->data;
+            b->cursor = nir_before_instr(&trace->instr);
+            for (unsigned i = 0; i < ARRAY_SIZE(s->args); ++i)
+               nir_store_reg(b, trace->src[i].ssa, s->args[i]);
+            nir_store_reg(b, nir_imm_int(b, last), s->pc);
+            nir_instr_remove(&trace->instr);
+            b->cursor = nir_after_cf_node(node);
+            nir_def *pc = nir_load_reg(b, s->pc);
+            nir_store_reg(b, nir_bcsel(b, nir_ieq_imm(b, pc, last), nir_imm_int(b, 0), pc), s->pc);
+         } else if (node->type == nir_cf_node_loop) {
+            lvp_resume_list(b, s, &nir_cf_node_as_loop(node)->body);
+         } else {
+            nir_if *nif = nir_cf_node_as_if(node);
+            /* The branch must read the saved predicate on re-entry, even
+             * when the region which computed it has been skipped. */
+            if (!nir_src_is_const(nif->condition)) {
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(nif->condition.ssa->parent_instr);
+               assert(load->intrinsic == nir_intrinsic_load_reg);
+               b->cursor = nir_before_cf_node(node);
+               nir_def *test = nir_load_reg(b, load->src[0].ssa);
+               nir_src_rewrite(&nif->condition, test);
+               condition = test->parent_instr;
+            }
+            lvp_resume_list(b, s, &nif->then_list);
+            lvp_resume_list(b, s, &nif->else_list);
+         }
+         /* An earlier scope can be skipped when the saved PC lies
+          * beyond its last site. On normal execution the PC is zero. */
+         if (end && !site) {
+            nir_cf_list part;
+            b->cursor = nir_cf_extract(&part, nir_before_cf_node(node), nir_after_cf_node(node));
+            nir_def *pc = nir_load_reg(b, s->pc);
+            if (!condition)
+               condition = pc->parent_instr;
+            nir_if *scope = nir_push_if(b, nir_ult_imm(b, pc, last + 1));
+            nir_cf_reinsert(&part, b->cursor);
+            nir_pop_if(b, NULL);
+            end = &scope->cf_node;
+         } else {
+            end = node;
+         }
+         prev = nir_cf_node_prev(end);
+      }
+      node = prev;
+   }
+   if (end)
+      lvp_guard_region(b, s, nir_before_cf_list(list), end, condition);
+}
+
+static void
+lvp_suspend_trace_loops(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_builder b = nir_builder_create(impl);
+   struct lvp_suspend s = {
+      .sites = _mesa_pointer_hash_table_create(NULL),
+      .ends = _mesa_pointer_hash_table_create(NULL),
+   };
+   struct util_dynarray calls;
+   util_dynarray_init(&calls, NULL);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(ins, block) {
+         if (ins->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_trace_ray)
+            util_dynarray_append(&calls, nir_intrinsic_instr *, nir_instr_as_intrinsic(ins));
+      }
+   }
+   /* An earlier DCE pass can remove all traces. */
+   if (!util_dynarray_num_elements(&calls, nir_intrinsic_instr *))
+      goto finish;
+   nir_intrinsic_instr *first = *(nir_intrinsic_instr **)util_dynarray_begin(&calls);
+   nir_def *constant[ARRAY_SIZE(s.args)] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(s.args); ++i) {
+      if (!nir_src_is_const(first->src[i]))
+         continue;
+      nir_def *def = first->src[i].ssa;
+      constant[i] = def;
+      util_dynarray_foreach(&calls, nir_intrinsic_instr *, call) {
+         nir_src src = (*call)->src[i];
+         if (!nir_src_is_const(src) ||
+             memcmp(nir_src_as_const_value(src), nir_src_as_const_value(first->src[i]),
+                    def->num_components * sizeof(nir_const_value))) {
+            constant[i] = NULL;
+            break;
+         }
+      }
+   }
+   /* Isolate the shader body from invariant launch data. Empty ifs
+    * split the basic blocks at each call without duplicating loop bodies. */
+   nir_cf_list orig;
+   nir_cf_list_extract(&orig, &impl->body);
+   b.cursor = nir_after_impl(impl);
+   nir_def *always = nir_imm_true(&b);
+   nir_if *body = nir_push_if(&b, always);
+   nir_cf_reinsert(&orig, b.cursor);
+   nir_pop_if(&b, body);
+   uintptr_t index = 0;
+   util_dynarray_foreach(&calls, nir_intrinsic_instr *, call) {
+      b.cursor = nir_after_instr(&(*call)->instr);
+      nir_if *marker = nir_push_if(&b, always);
+      nir_pop_if(&b, marker);
+      _mesa_hash_table_insert(s.sites, &marker->cf_node, *call);
+      ++index;
+      for (nir_cf_node *p = &marker->cf_node; p != &body->cf_node; p = p->parent)
+         _mesa_hash_table_insert(s.ends, p, (void *)index);
+   }
+   nir_foreach_block(block, impl) {
+      if (block == nir_start_block(impl))
+         continue;
+      nir_foreach_instr_safe(instr, block) {
+         bool invariant = instr->type == nir_instr_type_load_const;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            switch (in->intrinsic) {
+            case nir_intrinsic_load_ray_launch_id:
+            case nir_intrinsic_load_ray_launch_size:
+               invariant = true;
+               break;
+            case nir_intrinsic_load_const_buf_base_addr_lvp:
+               invariant = nir_src_is_const(in->src[0]);
+               break;
+            default:
+               break;
+            }
+         }
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_iadd && alu->def.bit_size == 64)
+               invariant = alu->src[0].src.ssa->parent_instr->block == nir_start_block(impl) &&
+                           alu->src[1].src.ssa->parent_instr->block == nir_start_block(impl);
+         }
+         if (invariant)
+            nir_instr_move(nir_before_cf_node(&body->cf_node), instr);
+      }
+   }
+   nir_rematerialize_derefs_in_use_blocks_impl(impl);
+   nir_progress(true, impl, nir_metadata_none);
+   /* Coalesce loop PHIs first, then make cross-region uses explicit.
+    * After restructuring, rebuild SSA over the new back edge. */
+   nir_convert_from_ssa(shader, true, false);
+   nir_foreach_block(block, impl) {
+      if (block != nir_start_block(impl))
+         nir_lower_ssa_defs_to_regs_block(block);
+   }
+   s.pc = nir_decl_reg(&b, 1, 32, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(s.args); ++i)
+      s.args[i] =
+          nir_decl_reg(&b, first->src[i].ssa->num_components, first->src[i].ssa->bit_size, 0);
+   lvp_resume_list(&b, &s, &body->then_list);
+   nir_progress(true, impl, nir_metadata_none);
+   nir_lower_returns(shader);
+   /* Only declarations may precede the dispatch loop. In particular
+    * nir_lower_returns initializes its exit flag on every iteration. */
+   nir_cf_list step;
+   nir_foreach_instr_safe(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_decl_reg)
+         nir_instr_move(nir_before_impl(impl), instr);
+   }
+   nir_cursor start = nir_after_reg_decls(impl);
+   nir_cf_extract(&step, start, nir_after_impl(impl));
+   b.cursor = nir_after_impl(impl);
+   nir_store_reg(&b, nir_imm_int(&b, 0), s.pc);
+   nir_push_loop(&b);
+   b.cursor = nir_cf_reinsert(&step, b.cursor);
+   nir_break_if(&b, nir_ieq_imm(&b, nir_load_reg(&b, s.pc), 0));
+   nir_def *a[ARRAY_SIZE(s.args)];
+   for (unsigned i = 0; i < ARRAY_SIZE(a); ++i)
+      a[i] = constant[i] ? constant[i] : nir_load_reg(&b, s.args[i]);
+   nir_trace_ray(&b, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+   nir_pop_loop(&b, NULL);
+   nir_progress(true, impl, nir_metadata_none);
+   nir_lower_reg_intrinsics_to_ssa(shader);
+   nir_validate_shader(shader, "raygen suspension");
+finish:
+   util_dynarray_fini(&calls);
+   _mesa_hash_table_destroy(s.sites, NULL);
+   _mesa_hash_table_destroy(s.ends, NULL);
+}
+
 static bool
 lvp_trace_can_exit_loop(nir_block *call, nir_cf_node *loop)
 {
@@ -2521,7 +2745,20 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    nir_builder *b = &_b;
 
 #ifdef VP_HACKRTCORE
-   b->shader->info.workgroup_size[0] = 32;
+   /* Single-SM validation launches one subgroup. A full GPU uses the
+    * raygen distribution unit measured with native launch IDs. */
+   const char *threads = getenv("HACKRTCORE_RAYGEN_THREADS");
+   unsigned width = 32;
+   if (threads) {
+      char *end;
+      unsigned long value = strtoul(threads, &end, 10);
+      if (*end || !value || value > 1024 || value % 32) {
+         ralloc_free(b->shader);
+         return;
+      }
+      width = value;
+   }
+   b->shader->info.workgroup_size[0] = width;
 #else
    b->shader->info.workgroup_size[0] = 8;
 #endif
@@ -2570,6 +2807,7 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
          }
       }
    }
+   bool leaf_raygen = compiler.unified_calls && !has_callable;
    compiler.unified_calls &= has_flat_raygen;
    /* One non-nested frame can remain in registers, like raygen live values.
     * Nested callable frames retain independently addressed stack storage. */
@@ -2659,6 +2897,8 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       callable->spill_base = callable->stage->scratch_size;
 #ifdef VP_HACKRTCORE
       NIR_PASS(_, callable->stage, lvp_keep_ray_inputs);
+      if (leaf_raygen && callable->structured)
+         lvp_suspend_trace_loops(callable->stage);
       if (!callable->structured)
 #endif
          nir_lower_shader_calls(callable->stage, &options, &callable->resumes,

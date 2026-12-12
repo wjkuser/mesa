@@ -55,14 +55,119 @@ void vp_dbg(const char *fmt, ...)
    va_end(args);
 }
 
-static void release_module(struct vp_cso *cso)
+static void
+vp_release_image(struct vp_compute_image *image)
 {
-   if (cso && cso->vx_module) {
-      vx_kernel_release(cso->vx_kernel);
-      vx_module_release(cso->vx_module);
-      cso->vx_kernel = NULL;
-      cso->vx_module = NULL;
+   if (image->module) {
+      vx_kernel_release(image->kernel);
+      vx_module_release(image->module);
    }
+   vp_free_blob(image->data);
+}
+
+/* The multi-SM driver uses the single entry-point vxbin ABI. Kind 3
+ * records the actual register allocation, including startup. Use memcpy
+ * since the string table need not end on a word boundary. */
+static unsigned
+vp_image_registers(const struct vp_compute_image *image)
+{
+   const uint8_t *bytes = image->data;
+   if (image->size < 28 || memcmp(bytes + image->size - 8, "VXSYMTAB", 8))
+      return 0;
+   const uint8_t *end = bytes + image->size - 12;
+   uint32_t count;
+   memcpy(&count, end, sizeof(count));
+   if (count > (image->size - 28) / 16)
+      return 0;
+   for (unsigned i = 0; i < count; i++) {
+      end -= 16;
+      uint16_t kind;
+      memcpy(&kind, end + 6, sizeof(kind));
+      if (kind == 3) {
+         uint64_t words;
+         memcpy(&words, end + 8, sizeof(words));
+         return words && words <= UINT32_MAX ? words : 0;
+      }
+   }
+   return 0;
+}
+
+/* The register allocator can exchange spills for resident warps. Only
+ * consider that trade when another group can actually use the space.
+ * The busiest partition must fit its share of the entire resident set. */
+static bool
+vp_raygen_budget(struct vp_cso *cso, struct vp_screen *screen, unsigned threads)
+{
+   const struct vp_compiler_target *gpu = &screen->target;
+   uint64_t cores, slots;
+   if (vx_device_query(screen->dev, VX_CAPS_NUM_CORES, &cores) ||
+       vx_device_query(screen->dev, VX_CAPS_NUM_WARPS, &slots) || !cores || !slots)
+      return false;
+   unsigned words = vp_image_registers(&cso->normal);
+   if (!words || !gpu->warp_size || !threads || !gpu->granule ||
+       gpu->granule % gpu->warp_size)
+      return false;
+
+   unsigned warps = DIV_ROUND_UP(threads, gpu->warp_size);
+   unsigned unit = gpu->granule / gpu->warp_size;
+   unsigned capacity = gpu->words / gpu->partitions / gpu->granule;
+   unsigned resident = (capacity / DIV_ROUND_UP(words, unit)) * gpu->partitions / warps;
+   if (!resident)
+      return false;
+   if ((resident + 1) * warps <= slots) {
+      unsigned peak = DIV_ROUND_UP((resident + 1) * warps, gpu->partitions);
+      cso->budget = (capacity / peak) * unit;
+      cso->resident_grid = cores * resident;
+   }
+   return true;
+}
+
+/* Keep a distinct link address for each image. Alternating dispatches can
+ * reuse both modules without replacing code under a resident kernel. */
+static bool
+vp_compile_image(struct vp_screen *screen, const struct vp_compiler_target *target,
+                 const char *ir, struct vp_compute_image *image)
+{
+   simple_mtx_lock(&screen->resident_lock);
+   bool ok = vp_compile_vxbin(target, ir, screen->next_program_address, false,
+                              &image->data, &image->size);
+   if (ok) {
+      uint64_t image_end;
+      memcpy(&image_end, (const char *)image->data + 8, sizeof(image_end));
+      screen->next_program_address = ALIGN_POT(image_end, 4096);
+   }
+   simple_mtx_unlock(&screen->resident_lock);
+   return ok;
+}
+
+static struct vp_compute_image *
+vp_select_image(struct vp_screen *screen, struct vp_cso *cso, const uint32_t grid[3])
+{
+   /* A grid that already fits has no waiting group to hide spill traffic.
+    * Compare without multiplying three potentially large dimensions. */
+   if (!cso->budget || (uint64_t)grid[0] * grid[1] <= cso->resident_grid / grid[2])
+      return &cso->normal;
+
+   if (!cso->compact.data) {
+      struct vp_compiler_target target = screen->target;
+      target.max_words = cso->budget;
+      if (!vp_compile_image(screen, &target, cso->ir, &cso->compact))
+         return NULL;
+      vp_free_ir(cso->ir);
+      cso->ir = NULL;
+      unsigned words = vp_image_registers(&cso->compact);
+      if (!words)
+         return NULL;
+      /* Account for the packaged image, not just allocator intent.
+       * Decline a larger upload or a variant with no residency gain. */
+      if (words > cso->budget || cso->compact.size > cso->normal.size) {
+         cso->budget = 0;
+         vp_release_image(&cso->compact);
+         cso->compact = (struct vp_compute_image){0};
+         return &cso->normal;
+      }
+   }
+   return &cso->compact;
 }
 
 static void *create_compute_state(struct pipe_context *pipe,
@@ -88,22 +193,21 @@ static void *create_compute_state(struct pipe_context *pipe,
    struct vp_screen *screen = vp_reg_get(pipe->screen);
    bool ok = vp_nir_to_llvm(&screen->target, nir, &ir, NULL, NULL, 1, 0);
    cso->scratch_size = nir->scratch_size;
-   if (ok) {
-      /* Fixed-linked images need distinct addresses to remain resident when
-       * dispatches alternate shaders, including across contexts. */
-      simple_mtx_lock(&screen->resident_lock);
-      ok = vp_compile_vxbin(&screen->target, ir, screen->next_program_address, false,
-                            &cso->vxbin, &cso->vxbin_size);
-      if (ok) {
-         uint64_t image_end;
-         memcpy(&image_end, (const char *)cso->vxbin + 8, sizeof(image_end));
-         screen->next_program_address = ALIGN_POT(image_end, 4096);
+   if (ok)
+      ok = vp_compile_image(screen, &screen->target, ir, &cso->normal);
+   if (ok && screen->target.partitions && screen->target.xlen == 32 &&
+       !cso->lmem_size && getenv("HACKRTCORE_RAYGEN_THREADS") &&
+       strstr(ir, "\"vortex-rt-pipeline\"")) {
+      ok = vp_raygen_budget(cso, screen, nir->info.workgroup_size[0]);
+      if (ok && cso->budget) {
+         cso->ir = ir;
+         ir = NULL;
       }
-      simple_mtx_unlock(&screen->resident_lock);
    }
    vp_free_ir(ir);
    ralloc_free(nir);
    if (!ok) {
+      vp_release_image(&cso->normal);
       free(cso);
       return NULL;
    }
@@ -124,8 +228,9 @@ static void delete_compute_state(struct pipe_context *pipe, void *state)
       return;
    if (ctx->cur_cso == cso)
       ctx->cur_cso = NULL;
-   release_module(cso);
-   vp_free_blob(cso->vxbin);
+   vp_free_ir(cso->ir);
+   vp_release_image(&cso->normal);
+   vp_release_image(&cso->compact);
    free(cso);
 }
 
@@ -175,6 +280,11 @@ static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *
       pipe_buffer_read(pipe, info->indirect, info->indirect_offset, sizeof(grid), grid);
    if (!grid[0] || !grid[1] || !grid[2])
       return;
+   struct vp_compute_image *image = vp_select_image(screen, cso, grid);
+   if (!image) {
+      mesa_loge("vortexpipe: raygen image compilation failed");
+      abort();
+   }
    if (ctx->transfer_pending) {
       /* The compute transfer probe measures dispatches without a raygen
        * pipeline. A raygen launch after readback refetches from L2. */
@@ -212,13 +322,13 @@ static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *
    vp_dbg("vortexpipe: dispatch %u shader=%p grid=%u,%u,%u block=%u,%u,%u shared=%u",
           ctx->launches, (void *)cso, grid[0], grid[1], grid[2],
           info->block[0], info->block[1], info->block[2], cso->lmem_size);
-   bool ok = cso && vp_launch(pipe->screen, ctx->dev, cso->vxbin, cso->vxbin_size,
-                              &cso->vx_module, &cso->vx_kernel,
-                              cbufs, cso->descs, cso->num_descs,
-                              ssbos, count, grid, info->block, info->grid_base,
-                              cso->lmem_size,
-                              cso->scratch_size + info->variable_private_mem,
-                              cso->scratch_private, screen->has_rtu);
+   bool ok = vp_launch(pipe->screen, ctx->dev, image->data, image->size,
+                       &image->module, &image->kernel,
+                       cbufs, cso->descs, cso->num_descs,
+                       ssbos, count, grid, info->block, info->grid_base,
+                       cso->lmem_size,
+                       cso->scratch_size + info->variable_private_mem,
+                       cso->scratch_private, screen->has_rtu);
    for (unsigned i = 0; i < VP_MAX_CBUFS; i++)
       if (maps[i])
          pipe_buffer_unmap(pipe, maps[i]);

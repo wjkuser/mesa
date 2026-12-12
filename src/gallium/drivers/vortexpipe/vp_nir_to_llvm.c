@@ -320,6 +320,28 @@ emit_uniform(struct vp_tr *t, LLVMValueRef value)
    return LLVMBuildCall2(t->b, function_type, function, &value, 1, "uniform");
 }
 
+static int vp_desc_addr_offset(nir_def *def, unsigned *cbuf_index);
+
+/* A statically selected binding points into the driver-uploaded descriptor
+ * block, which is immutable and uniform during dispatch. Only the pointer
+ * lives there. Accesses to the actual buffer retain their memory semantics. */
+static LLVMValueRef
+vp_buffer_base(struct vp_tr *t, nir_def *addr, LLVMValueRef pointer)
+{
+   unsigned slot = UINT_MAX;
+   bool fixed = vp_desc_addr_offset(addr, &slot) >= 0 && slot != UINT_MAX;
+   if (fixed)
+      pointer = LLVMBuildAddrSpaceCast(t->b, pointer, LLVMPointerTypeInContext(t->ctx, 4),
+                                      "descriptor_ptr");
+   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, pointer, "ssbobase");
+   if (!fixed)
+      return base;
+   LLVMSetMetadata(base, LLVMGetMDKindIDInContext(t->ctx, "invariant.load", 14),
+                   LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, NULL, 0)));
+   return emit_uniform(t, base);
+}
+
+
 /* llvm.sqrt.f32 -> the RISC-V backend lowers it to the Vortex FPU fsqrt.s.
  * Declared once per module (LLVM recognises the reserved intrinsic name). */
 static LLVMValueRef
@@ -2174,7 +2196,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
           * which vp_launch relocates host->device before upload. */
          LLVMValueRef desc = intr_src(t, in, 0);              /* descriptor addr */
          LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-         base = LLVMBuildLoad2(t->b, t->i64, dp, "ssbobase"); /* lp_jit_buffer.ptr */
+         base = vp_buffer_base(t, in->src[0].ssa, dp); /* lp_jit_buffer.ptr */
       }
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1),
                                         t->i64, "");
@@ -2242,7 +2264,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       } else {
          LLVMValueRef desc = intr_src(t, in, 1);
          LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-         base = LLVMBuildLoad2(t->b, t->i64, dp, "ssbobase");
+         base = vp_buffer_base(t, in->src[1].ssa, dp);
       }
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 2),
                                         t->i64, "");

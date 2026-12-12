@@ -2,16 +2,23 @@
 #ifndef VP_COMPUTE_H
 #define VP_COMPUTE_H
 
+struct vp_compute_image {
+   void *data;
+   size_t size;
+   vx_module_h module;
+   vx_kernel_h kernel;
+};
+
 struct vp_cso {
-   void *vxbin;
-   size_t vxbin_size;
+   struct vp_compute_image normal, compact;
+   char *ir;
+   uint64_t resident_grid;
+   unsigned budget;
    unsigned lmem_size;
    unsigned scratch_size;
    bool scratch_private;
    struct vp_desc descs[VP_MAX_DESCS];
    unsigned num_descs;
-   vx_module_h vx_module;
-   vx_kernel_h vx_kernel;
 };
 
 struct vp_context {
