@@ -57,16 +57,16 @@ public:
    uint32_t build(const void *base)
    {
       std::vector<vortex::raytrace::BvhPrimitive> primitives;
-      collect(static_cast<const uint8_t *>(base), LVP_BVH_ROOT_NODE, primitives);
+      const auto flags = static_cast<const lvp_bvh_header *>(base)->build_flags;
+      const bool static_fast_trace = (flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) &&
+                                     !(flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
+      collect(static_cast<const uint8_t *>(base), LVP_BVH_ROOT_NODE, primitives, static_fast_trace);
       std::stable_sort(primitives.begin(), primitives.end(), [](const auto &a, const auto &b) {
          VxBvhLeafHeader ah, bh;
          memcpy(&ah, a.payload.data(), sizeof(ah));
          memcpy(&bh, b.payload.data(), sizeof(bh));
          return std::pair(ah.geometry_index, ah.prim_base) < std::pair(bh.geometry_index, bh.prim_base);
       });
-      const auto flags = static_cast<const lvp_bvh_header *>(base)->build_flags;
-      const bool static_fast_trace = (flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) &&
-                                     !(flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
       uint32_t root = vortex::raytrace::append_bvh(primitives, layout, bytes, {}, static_fast_trace);
       if (root == UINT32_MAX)
          throw std::runtime_error("RTU BVH exceeds leaf address range");
@@ -74,14 +74,14 @@ public:
    }
 
    void collect(const uint8_t *base, uint32_t id,
-                std::vector<vortex::raytrace::BvhPrimitive> &primitives)
+                std::vector<vortex::raytrace::BvhPrimitive> &primitives, bool static_fast_trace)
    {
       if (id == LVP_BVH_INVALID_NODE)
          return;
       if ((id & 7u) == lvp_bvh_node_internal) {
          const auto &box = *reinterpret_cast<const lvp_bvh_box_node *>(base + (id & ~7u));
-         collect(base, box.children[0], primitives);
-         collect(base, box.children[1], primitives);
+         collect(base, box.children[0], primitives, static_fast_trace);
+         collect(base, box.children[1], primitives, static_fast_trace);
          return;
       }
       const uint32_t offset = node(base, id);
@@ -102,21 +102,19 @@ public:
       } else {
          const auto &instance = *static_cast<const lvp_bvh_instance_node *>(source);
          const auto &box = reinterpret_cast<const lvp_bvh_header *>(instance.bvh_ptr)->bounds;
-         const float *low = reinterpret_cast<const float *>(&box.min);
-         const float *high = reinterpret_cast<const float *>(&box.max);
-         // Vulkan defines an instance of an empty BLAS as a degenerate
-         // instance bounded by its origin. Transforming the empty (+inf,-inf)
-         // bounds instead produces NaNs, which are not valid SAH inputs.
-         const bool empty = low[0] > high[0] || low[1] > high[1] || low[2] > high[2];
-         for (unsigned a = 0; a < 3; ++a) {
-            const float *row = instance.otw_matrix.values[a];
-            primitive.mn[a] = primitive.mx[a] = row[3];
-            if (empty)
-               continue;
-            for (unsigned b = 0; b < 3; ++b) {
-               primitive.mn[a] += std::min(row[b] * low[b], row[b] * high[b]);
-               primitive.mx[a] += std::max(row[b] * low[b], row[b] * high[b]);
-            }
+         float transform[12], low[3], high[3];
+         memcpy(transform, instance.otw_matrix.values, sizeof(transform));
+         memcpy(low, &box.min, sizeof(low));
+         memcpy(high, &box.max, sizeof(high));
+         if (low[0] > high[0] || low[1] > high[1] || low[2] > high[2]) {
+            // Keep the Vulkan ID and metadata from node(). Static trace builds
+            // omit the reference. In an editable tree it occupies its origin.
+            if (static_fast_trace)
+               return;
+            for (unsigned a = 0; a < 3; ++a)
+               primitive.mn[a] = primitive.mx[a] = transform[4 * a + 3];
+         } else {
+            vortex::raytrace::instance_bounds(transform, low, high, primitive.mn, primitive.mx);
          }
       }
       primitives.push_back(std::move(primitive));

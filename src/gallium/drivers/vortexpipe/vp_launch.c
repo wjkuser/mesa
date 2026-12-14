@@ -882,6 +882,19 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
          unsigned set = descs[i].cbuf_index;
          for (uint32_t offset = 0; offset + sizeof(struct lp_descriptor) <= cbufs[set].size;
               offset += VP_DESC_STRIDE) {
+            /* The function table is shared by views of the same format.
+             * A sampled view can therefore enable sampling on a storage
+             * image's table. Keep the image ABI at its declared slot. */
+            bool storage = false;
+            for (uint32_t j = 0; j < num_descs; j++) {
+               if (descs[j].kind == VP_DESC_IMAGE && descs[j].cbuf_index == set &&
+                   descs[j].offset == offset) {
+                  storage = true;
+                  break;
+               }
+            }
+            if (storage)
+               continue;
             struct lp_descriptor src;
             memcpy(&src, (const char *)cbufs[set].host + offset, sizeof(src));
             if (!src.functions || vp_reg_get(src.functions) != src.functions)

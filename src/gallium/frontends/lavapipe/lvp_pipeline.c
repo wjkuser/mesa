@@ -79,6 +79,20 @@ shader_destroy(struct lvp_device *device, struct lvp_shader *shader, bool locked
 void
 lvp_pipeline_destroy(struct lvp_device *device, struct lvp_pipeline *pipeline, bool locked)
 {
+#ifdef VP_HACKRTCORE
+   if (pipeline->rt.tiles) {
+      if (!locked)
+         simple_mtx_lock(&device->queue.lock);
+      while (pipeline->rt.tiles) {
+         struct lvp_ray_tile *tile = pipeline->rt.tiles;
+         pipeline->rt.tiles = tile->next;
+         device->queue.ctx->delete_compute_state(device->queue.ctx, tile->cso);
+         free(tile);
+      }
+      if (!locked)
+         simple_mtx_unlock(&device->queue.lock);
+   }
+#endif
    lvp_forall_stage(i)
       shader_destroy(device, &pipeline->shaders[i], locked);
 

@@ -2734,6 +2734,112 @@ lvp_prepare_continuation_predicates(nir_shader *shader)
    NIR_PASS_V(shader, nir_opt_dce);
 }
 
+#ifdef VP_HACKRTCORE
+/* The observed launch unit is a rectangle of whole subgroups. First fit
+ * the short image dimension, then prefer a compact rectangle. Between
+ * transposed shapes choose the one with fewer padded tiles, then smaller X.
+ * The thread count comes from the raygen placement probe. */
+static unsigned
+ray_tile_width(uint32_t width, uint32_t height, unsigned threads,
+               unsigned unit_x, unsigned unit_y)
+{
+   unsigned max_x = util_next_power_of_two(MIN2(width, threads));
+   unsigned max_y = util_next_power_of_two(MIN2(height, threads));
+   unsigned best = 0, excess = UINT_MAX, side = UINT_MAX;
+   uint64_t blocks = UINT64_MAX;
+   for (unsigned x = unit_x; x <= threads; x += unit_x) {
+      unsigned y = threads / x;
+      if (x * y != threads || y % unit_y)
+         continue;
+      unsigned spill = MAX2(DIV_ROUND_UP(x, max_x), DIV_ROUND_UP(y, max_y));
+      unsigned span = MAX2(x, y);
+      uint64_t count = (1 + (uint64_t)(width - 1) / x) * (1 + (height - 1) / y);
+      if (spill < excess || (spill == excess &&
+          (span < side || (span == side && count < blocks)))) {
+         best = x;
+         excess = spill;
+         side = span;
+         blocks = count;
+      }
+   }
+   assert(best);
+   return best;
+}
+
+/* Keep the physical block linear. Only the logical ray index is tiled:
+ * the low bits of the thread index enumerate pixels inside one warp, the
+ * remaining bits select its rectangle in the block. All stages and the
+ * bounds check consume the same launch ID. */
+static bool
+lower_ray_tile(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+{
+   if (instr->intrinsic != nir_intrinsic_load_global_invocation_id)
+      return false;
+   const struct lvp_ray_tile *tile = data;
+   unsigned wx = tile->warp_width, wy = 32 / wx;
+   unsigned bx = tile->block_width, by = b->shader->info.workgroup_size[0] / bx;
+   b->cursor = nir_before_instr(&instr->instr);
+   nir_def *group = nir_load_workgroup_id(b);
+   nir_def *id = nir_channel(b, nir_load_local_invocation_id(b), 0);
+   nir_def *warp = nir_udiv_imm(b, id, 32);
+   nir_def *u = nir_umod_imm(b, warp, bx / wx);
+   nir_def *v = nir_udiv_imm(b, warp, bx / wx);
+   nir_def *x = nir_iadd(b, nir_imul_imm(b, u, wx), nir_umod_imm(b, id, wx));
+   nir_def *y = nir_iadd(b, nir_imul_imm(b, v, wy), nir_udiv_imm(b, nir_umod_imm(b, id, 32), wx));
+   x = nir_iadd(b, nir_imul_imm(b, nir_channel(b, group, 0), bx), x);
+   y = nir_iadd(b, nir_imul_imm(b, nir_channel(b, group, 1), by), y);
+   nir_def_replace(&instr->def, nir_vec3(b, x, y, nir_channel(b, group, 2)));
+   return true;
+}
+
+static void *
+compile_ray_grid(struct lvp_pipeline *pipeline, struct lvp_ray_tile *tile)
+{
+   struct lvp_shader *shader = &pipeline->shaders[MESA_SHADER_RAYGEN];
+   nir_shader *nir = nir_shader_clone(NULL, shader->pipeline_nir->nir);
+   if (tile)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_ray_tile, nir_metadata_control_flow, tile);
+   const struct nir_lower_compute_system_values_options options = {0};
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &options);
+   lvp_shader_optimize(nir);
+   /* Tile variants are created during submission under the queue lock. */
+   return lvp_shader_compile(pipeline->device, shader, nir, tile != NULL);
+}
+
+void *
+lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
+             uint32_t depth, uint32_t grid[3])
+{
+   struct lvp_shader *shader = &pipeline->shaders[MESA_SHADER_RAYGEN];
+   unsigned threads = shader->pipeline_nir->nir->info.workgroup_size[0];
+   unsigned wx = height == 1 ? 32 : ray_tile_width(width, height, 32, 1, 1);
+   unsigned bx = height == 1 ? threads : ray_tile_width(width, height, threads, wx, 32 / wx);
+   grid[0] = 1 + (width - 1) / bx;
+   grid[1] = 1 + (height - 1) / (threads / bx);
+   grid[2] = depth;
+   if (bx == threads)
+      return shader->shader_cso;
+
+   for (struct lvp_ray_tile *tile = pipeline->rt.tiles; tile; tile = tile->next) {
+      if (tile->warp_width == wx && tile->block_width == bx)
+         return tile->cso;
+   }
+   struct lvp_ray_tile *tile = calloc(1, sizeof(*tile));
+   if (!tile)
+      return NULL;
+   tile->warp_width = wx;
+   tile->block_width = bx;
+   tile->cso = compile_ray_grid(pipeline, tile);
+   if (!tile->cso) {
+      free(tile);
+      return NULL;
+   }
+   tile->next = pipeline->rt.tiles;
+   pipeline->rt.tiles = tile;
+   return tile->cso;
+}
+#endif
+
 static void
 lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
                                  const VkRayTracingPipelineCreateInfoKHR *create_info)
@@ -3154,8 +3260,10 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    }
 #endif
 
+#ifndef VP_HACKRTCORE
    const struct nir_lower_compute_system_values_options compute_system_values = {0};
    NIR_PASS(_, b->shader, nir_lower_compute_system_values, &compute_system_values);
+#endif
    NIR_PASS(_, b->shader, nir_lower_global_vars_to_local);
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
 
@@ -3222,7 +3330,11 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
 
    struct lvp_shader *shader = &pipeline->shaders[MESA_SHADER_RAYGEN];
    lvp_shader_init(shader, b->shader);
+#ifdef VP_HACKRTCORE
+   shader->shader_cso = compile_ray_grid(pipeline, NULL);
+#else
    shader->shader_cso = lvp_shader_compile(pipeline->device, shader, nir_shader_clone(NULL, shader->pipeline_nir->nir), false);
+#endif
 
    util_dynarray_fini(&compiler.functions);
    for (unsigned i = 0; i < pipeline->rt.stage_count; i++)

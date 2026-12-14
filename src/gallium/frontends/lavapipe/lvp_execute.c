@@ -4547,11 +4547,32 @@ static void emit_ray_tracing_state(struct rendering_state *state)
       state->constbuf_dirty[MESA_SHADER_RAYGEN] = false;
    }
 
-   state->pctx->bind_compute_state(state->pctx, state->shaders[MESA_SHADER_RAYGEN]->shader_cso);
-
    state->pcbuf_dirty[MESA_SHADER_COMPUTE] = true;
    state->constbuf_dirty[MESA_SHADER_COMPUTE] = true;
    state->compute_shader_dirty = true;
+}
+
+static void
+launch_rays(struct rendering_state *state, const VkTraceRaysIndirectCommand2KHR *command)
+{
+   struct pipe_grid_info *info = &state->trace_rays_info;
+   if (!command->width || !command->height || !command->depth)
+      return;
+#ifdef VP_HACKRTCORE
+   void *cso = lvp_ray_grid(state->ray_tracing_pipeline, command->width,
+                            command->height, command->depth, info->grid);
+   if (!cso) {
+      mesa_loge("Failed to compile ray launch grid");
+      abort();
+   }
+#else
+   void *cso = state->shaders[MESA_SHADER_RAYGEN]->shader_cso;
+   info->grid[0] = DIV_ROUND_UP(command->width, info->block[0]);
+   info->grid[1] = DIV_ROUND_UP(command->height, info->block[1]);
+   info->grid[2] = DIV_ROUND_UP(command->depth, info->block[2]);
+#endif
+   state->pctx->bind_compute_state(state->pctx, cso);
+   state->pctx->launch_grid(state->pctx, info);
 }
 
 static void
@@ -4581,11 +4602,7 @@ handle_trace_rays(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
       .depth = trace->depth,
    };
 
-   state->trace_rays_info.grid[0] = DIV_ROUND_UP(trace->width, state->trace_rays_info.block[0]);
-   state->trace_rays_info.grid[1] = DIV_ROUND_UP(trace->height, state->trace_rays_info.block[1]);
-   state->trace_rays_info.grid[2] = DIV_ROUND_UP(trace->depth, state->trace_rays_info.block[2]);
-
-   state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
+   launch_rays(state, command);
 }
 
 static void
@@ -4624,13 +4641,8 @@ handle_trace_rays_indirect(struct vk_cmd_queue_entry *cmd, struct rendering_stat
       .depth = src->depth,
    };
 
-   state->trace_rays_info.grid[0] = DIV_ROUND_UP(src->width, state->trace_rays_info.block[0]);
-   state->trace_rays_info.grid[1] = DIV_ROUND_UP(src->height, state->trace_rays_info.block[1]);
-   state->trace_rays_info.grid[2] = DIV_ROUND_UP(src->depth, state->trace_rays_info.block[2]);
-
    state->pctx->buffer_unmap(state->pctx, transfer);
-
-   state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
+   launch_rays(state, command);
 }
 
 static void
@@ -4653,13 +4665,8 @@ handle_trace_rays_indirect2(struct vk_cmd_queue_entry *cmd, struct rendering_sta
       state, MESA_SHADER_COMPUTE, sizeof(VkTraceRaysIndirectCommand2KHR));
    *command = *src;
 
-   state->trace_rays_info.grid[0] = DIV_ROUND_UP(src->width, state->trace_rays_info.block[0]);
-   state->trace_rays_info.grid[1] = DIV_ROUND_UP(src->height, state->trace_rays_info.block[1]);
-   state->trace_rays_info.grid[2] = DIV_ROUND_UP(src->depth, state->trace_rays_info.block[2]);
-
    state->pctx->buffer_unmap(state->pctx, transfer);
-
-   state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
+   launch_rays(state, command);
 }
 
 static void

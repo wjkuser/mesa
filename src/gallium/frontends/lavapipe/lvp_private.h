@@ -506,6 +506,14 @@ struct lvp_ray_tracing_group {
    uint32_t isec_index;
 };
 
+#ifdef VP_HACKRTCORE
+struct lvp_ray_tile {
+   unsigned warp_width, block_width;
+   void *cso;
+   struct lvp_ray_tile *next;
+};
+#endif
+
 struct lvp_pipeline {
    struct vk_object_base base;
    struct lvp_device *                          device;
@@ -542,12 +550,21 @@ struct lvp_pipeline {
       uint32_t group_count;
       uint32_t stack_size;
       bool dynamic_stack_size;
+#ifdef VP_HACKRTCORE
+      struct lvp_ray_tile *tiles;
+#endif
    } rt;
 
    unsigned num_groups;
    unsigned num_groups_total;
    VkPipeline groups[0];
 };
+
+#ifdef VP_HACKRTCORE
+void *
+lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
+             uint32_t depth, uint32_t grid[3]);
+#endif
 
 /* Minimum requirement by the spec. */
 #define LVP_MAX_EXEC_GRAPH_PAYLOADS 256
