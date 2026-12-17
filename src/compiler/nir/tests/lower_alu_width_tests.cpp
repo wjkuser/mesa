@@ -53,4 +53,41 @@ TEST_F(nir_lower_alu_width_test, fdot_order)
    EXPECT_EQ(nir_src_as_float(store->src[1]), 2.5521177519070385e+38);
 }
 
+TEST_F(nir_lower_alu_width_test, fdot_relaxed_yx)
+{
+   /* Distinguish a Y product accumulated into X from the default reverse
+    * reduction and the precise XYZW order. Inspect the ALU before folding.
+    */
+   for (bool enable : {false, true}) {
+      options.dot_yx_fma32 = enable;
+      for (bool precise : {false, true}) {
+         for (unsigned len : {2u, 3u, 4u}) {
+            b->exact = precise;
+            nir_def *src = nir_trim_vector(b, nir_imm_vec4(b, 3, 4, 5, 6), len);
+            nir_def *val = nir_fdot(b, src, src);
+            nir_variable *res = nir_local_variable_create(b->impl, glsl_float_type(), "res");
+            nir_intrinsic_instr *store =
+               nir_build_store_deref(b, &nir_build_deref_var(b, res)->def, val);
+
+            nir_lower_alu_width(b->shader, NULL, NULL);
+
+            nir_def *def = store->src[1].ssa;
+            for (int step = len - 1; step >= 0; step--) {
+               ASSERT_EQ(def->parent_instr->type, nir_instr_type_alu);
+               nir_alu_instr *op = nir_instr_as_alu(def->parent_instr);
+               ASSERT_EQ(op->op, step ? nir_op_ffma : nir_op_fmul);
+               unsigned channel = step;
+               if (!precise)
+                  channel = enable ? (step < 2 ? 1 - step : step) : len - 1 - step;
+               EXPECT_EQ(op->src[0].swizzle[0], channel);
+               EXPECT_EQ(op->src[1].swizzle[0], channel);
+               if (step)
+                  def = op->src[2].src.ssa;
+            }
+            b->cursor = nir_after_instr(&store->instr);
+         }
+      }
+   }
+}
+
 }

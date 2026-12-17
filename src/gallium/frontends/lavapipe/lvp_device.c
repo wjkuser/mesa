@@ -1287,6 +1287,14 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
 
    /* Vulkan 1.0 */
    strcpy(p->deviceName, device->pscreen->get_name(device->pscreen));
+#ifdef VP_HACKRTCORE
+   /* Match the native SBT ABI. Records with inline data (32-byte handle
+    * followed by a word) advance by 64 bytes, including in packed tables. */
+   if (!strncmp(p->deviceName, "vortexpipe", 10)) {
+      p->shaderGroupHandleAlignment = 32;
+      p->shaderGroupBaseAlignment = 64;
+   }
+#endif
    lvp_device_get_cache_uuid(p->pipelineCacheUUID);
 
    /* Vulkan 1.1 */
@@ -1413,6 +1421,9 @@ lvp_physical_device_init(struct lvp_physical_device *device,
       const char *dev_name = device->pscreen->get_name(device->pscreen);
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
          /* No mesh or task pipeline on device. */
+#ifdef VP_HACKRTCORE
+         device->vk.supported_extensions.NV_shader_sm_builtins = true;
+#endif
          device->vk.supported_extensions.EXT_mesh_shader = false;
          /* No transform feedback or geometry streams on device. */
          device->vk.supported_extensions.EXT_transform_feedback = false;
@@ -1426,6 +1437,11 @@ lvp_physical_device_init(struct lvp_physical_device *device,
 
    lvp_get_features(device, &device->vk.supported_features);
    lvp_get_properties(device, &device->vk.properties);
+   if (device->vk.supported_extensions.NV_shader_sm_builtins) {
+      device->vk.supported_features.shaderSMBuiltins = true;
+      device->vk.properties.shaderSMCount = device->pscreen->compute_caps.max_compute_units;
+      device->vk.properties.shaderWarpsPerSM = device->pscreen->compute_caps.max_subgroups;
+   }
 
 #ifdef LVP_USE_WSI_PLATFORM
    result = lvp_init_wsi(device);

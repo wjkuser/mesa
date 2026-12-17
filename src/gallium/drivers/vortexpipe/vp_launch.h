@@ -22,10 +22,6 @@ struct pipe_screen;
 extern "C" {
 #endif
 
-/* struct lp_descriptor stride in lavapipe's set descriptor buffer:
- * binding N's descriptor starts at N * VP_DESC_STRIDE. */
-#define VP_DESC_STRIDE 256
-
 struct vp_const_buffer {
    const void *host;
    uint32_t size;
@@ -73,7 +69,7 @@ bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_ssbo *ssbos, uint32_t num_ssbos,
                const uint32_t grid[3], const uint32_t block[3],
                const uint32_t grid_base[3],
-               uint32_t lmem_size, uint32_t scratch_size, bool scratch_private, bool has_rtu);
+               uint32_t lmem_size, uint32_t scratch_size, unsigned registers, bool has_rtu);
 
 /* The vertex-buffer geometry feeding a VS kernel: the distinct vertex-buffer
  * resources the draw binds, plus the per-attribute layout. Each attribute may

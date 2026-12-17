@@ -204,12 +204,18 @@ nir_get_live_defs(nir_cursor cursor, void *mem_ctx)
    nir_function_impl *impl = nir_cf_node_get_function(&block->cf_node);
    assert(impl->valid_metadata & nir_metadata_live_defs);
 
+   /* A following if consumes its condition after the block's last
+    * instruction. live_out contains only the edges to its successors,
+    * so seed the reverse walk with this control-flow use as well. */
+   nir_if *following_if = nir_block_get_following_if(block);
    switch (cursor.option) {
    case nir_cursor_before_block:
       return cursor.block->live_in;
 
    case nir_cursor_after_block:
-      return cursor.block->live_out;
+      if (!following_if)
+         return cursor.block->live_out;
+      break;
 
    case nir_cursor_before_instr:
       if (cursor.instr == nir_block_first_instr(cursor.instr->block))
@@ -217,15 +223,18 @@ nir_get_live_defs(nir_cursor cursor, void *mem_ctx)
       break;
 
    case nir_cursor_after_instr:
-      if (cursor.instr == nir_block_last_instr(cursor.instr->block))
+      if (!following_if && cursor.instr == nir_block_last_instr(cursor.instr->block))
          return cursor.instr->block->live_out;
       break;
    }
 
-   /* If we got here, we're an instruction cursor mid-block */
    const unsigned bitset_words = BITSET_WORDS(impl->ssa_alloc);
    BITSET_WORD *live = ralloc_array(mem_ctx, BITSET_WORD, bitset_words);
    memcpy(live, block->live_out, bitset_words * sizeof(BITSET_WORD));
+   if (following_if)
+      set_src_live(&following_if->condition, live);
+   if (cursor.option == nir_cursor_after_block)
+      return live;
 
    nir_foreach_instr_reverse(instr, block) {
       if (cursor.option == nir_cursor_after_instr && instr == cursor.instr)

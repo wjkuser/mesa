@@ -343,6 +343,174 @@ remat_chain_ssa_def(nir_builder *b, struct util_dynarray *buf,
    return last_def;
 }
 
+/* A resumed ray can reconstruct its conditionally selected origin and
+ * direction. Keep the original control flow on first entry. On resume,
+ * evaluate the dependency graph with selects, rejecting any source that
+ * could read mutable state or would require executing a skipped load.
+ */
+struct resume_input {
+   nir_block *call;
+   struct hash_table *available;
+   struct set *queued;
+   struct util_dynarray work;
+   bool merged_selector;
+};
+
+static nir_if *
+resume_merge(nir_instr *instr)
+{
+   nir_phi_instr *phi = nir_instr_as_phi(instr);
+   nir_cf_node *node = &instr->block->cf_node;
+   if (exec_list_length(&phi->srcs) != 2 || nir_cf_node_is_first(node))
+      return NULL;
+   nir_cf_node *prev = nir_cf_node_prev(node);
+   if (prev->type != nir_cf_node_if)
+      return NULL;
+   nir_if *nif = nir_cf_node_as_if(prev);
+   if (nif->control == nir_selection_control_dont_flatten)
+      return NULL;
+   bool t = false, f = false;
+   nir_foreach_phi_src(src, phi) {
+      t |= src->pred == nir_if_last_then_block(nif);
+      f |= src->pred == nir_if_last_else_block(nif);
+   }
+   return t && f ? nif : NULL;
+}
+
+static bool
+queue_resume_source(nir_src *src, void *data)
+{
+   struct resume_input *state = data;
+   nir_def *value = src->ssa;
+   nir_instr *instr = value->parent_instr;
+   if (_mesa_set_search(state->queued, value))
+      return true;
+   _mesa_set_add(state->queued, value);
+
+   /* A predicate selected by another predicate survives if-conversion.
+    * Test the original definition even if another ray input already
+    * materialized it at this call. */
+   if (instr->type == nir_instr_type_phi && value->bit_size == 1 &&
+       resume_merge(instr)) {
+      nir_foreach_phi_src(arm, nir_instr_as_phi(instr)) {
+         nir_instr *source = arm->src.ssa->parent_instr;
+         if (source->type == nir_instr_type_phi && resume_merge(source))
+            state->merged_selector = true;
+      }
+   }
+
+   struct hash_entry *entry = _mesa_hash_table_search(state->available, value);
+   if (entry && (entry->data != value ||
+                 nir_block_dominates(instr->block, state->call)))
+      return true;
+   util_dynarray_append(&state->work, nir_instr *, instr);
+   return true;
+}
+
+static bool
+can_resume_input(struct resume_input *state, nir_def *value)
+{
+   nir_src root = nir_src_for_ssa(value);
+   queue_resume_source(&root, state);
+   for (unsigned i = 0; i < util_dynarray_num_elements(&state->work, nir_instr *); i++) {
+      nir_instr *instr = *util_dynarray_element(&state->work, nir_instr *, i);
+      switch (instr->type) {
+      case nir_instr_type_phi: {
+         nir_if *nif = resume_merge(instr);
+         if (!nif)
+            return false;
+         queue_resume_source(&nif->condition, state);
+         break;
+      }
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_ubo ||
+             !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+      nir_foreach_src(instr, queue_resume_source, state);
+   }
+   return state->merged_selector;
+}
+
+static nir_def *
+remat_merged_ray_input(nir_builder *b, nir_instr *call, nir_def *value,
+                       struct hash_table *remap, bool *merged_selector,
+                       BITSET_WORD *flatten)
+{
+   nir_intrinsic_instr *ray = nir_instr_as_intrinsic(call);
+   if (ray->intrinsic != nir_intrinsic_trace_ray)
+      return NULL;
+   bool input = false;
+   const unsigned args[] = {6, 8}; /* ray origin and direction */
+   for (unsigned a = 0; a < ARRAY_SIZE(args); a++) {
+      nir_def *arg = ray->src[args[a]].ssa;
+      for (unsigned c = 0; c < arg->num_components; c++)
+         input |= value == nir_scalar_resolved(arg, c).def;
+   }
+   if (!input)
+      return NULL;
+
+   nir_cf_node *loop = call->block->cf_node.parent;
+   while (loop && loop->type != nir_cf_node_loop)
+      loop = loop->parent;
+   if (!loop)
+      return NULL;
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(loop));
+   if (!nir_block_dominates(value->parent_instr->block, pre))
+      return NULL;
+
+   struct hash_entry *cached = _mesa_hash_table_search(remap, value);
+   if (cached && cached->data != value)
+      return cached->data;
+
+   struct resume_input state = {
+      .available = remap,
+      .call = call->block,
+      .queued = _mesa_pointer_set_create(NULL),
+      .merged_selector = *merged_selector,
+   };
+   util_dynarray_init(&state.work, NULL);
+   nir_def *result = NULL;
+   if (can_resume_input(&state, value)) {
+      *merged_selector = true;
+      qsort(util_dynarray_begin(&state.work),
+            util_dynarray_num_elements(&state.work, nir_instr *),
+            sizeof(nir_instr *), compare_instr_indexes);
+      util_dynarray_foreach(&state.work, nir_instr *, item) {
+         nir_instr *instr = *item;
+         if (instr->type == nir_instr_type_phi) {
+            nir_if *nif = resume_merge(instr);
+            /* The outer ray loop can prepare a new origin immediately
+             * after a return. Select these same values on that path while
+             * retaining the control flow that chooses active lanes. */
+            nir_phi_instr *phi = nir_instr_as_phi(instr);
+            if (phi->def.bit_size > 1)
+               BITSET_SET(flatten, instr->block->index);
+            nir_phi_src *t = nir_phi_get_src_from_block(phi, nir_if_last_then_block(nif));
+            nir_phi_src *f = nir_phi_get_src_from_block(phi, nir_if_last_else_block(nif));
+            result = nir_bcsel(b,
+               _mesa_hash_table_search(remap, nif->condition.ssa)->data,
+               _mesa_hash_table_search(remap, t->src.ssa)->data,
+               _mesa_hash_table_search(remap, f->src.ssa)->data);
+         } else {
+            result = remat_ssa_def(b, nir_instr_def(instr), remap);
+         }
+         _mesa_hash_table_insert(remap, nir_instr_def(instr), result);
+      }
+   }
+   _mesa_set_destroy(state.queued, NULL);
+   util_dynarray_fini(&state.work);
+   return result;
+}
+
 struct pbv_array {
    struct nir_phi_builder_value **arr;
    unsigned len;
@@ -419,7 +587,8 @@ add_src_to_call_live_bitset(nir_src *src, void *state)
 
 static bool
 spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
-                                      const nir_lower_shader_calls_options *options)
+                                      const nir_lower_shader_calls_options *options,
+                                      BITSET_WORD **resume_merges)
 {
    /* TODO: If a SSA def is filled more than once, we probably want to just
     *       spill it at the LCM of the fill sites so we avoid unnecessary
@@ -586,6 +755,10 @@ spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
           */
          struct util_dynarray remat_chain;
          util_dynarray_init(&remat_chain, mem_ctx);
+         bool merged_selector = false;
+         if (resume_merges)
+            resume_merges[call_idx] =
+               rzalloc_array(resume_merges, BITSET_WORD, BITSET_WORDS(impl->num_blocks));
 
          unsigned offset = shader->scratch_size;
          for (unsigned w = 0; w < live_words; w++) {
@@ -611,6 +784,10 @@ spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
                                                 fill_defs, call_idx,
                                                 remap_table);
                   util_dynarray_clear(&remat_chain);
+               } else if (resume_merges &&
+                          (new_def = remat_merged_ray_input(&after, instr, def, remap_table,
+                                                           &merged_selector, resume_merges[call_idx]))) {
+                  assert(new_def->num_components == def->num_components);
                } else {
                   bool is_bool = def->bit_size == 1;
                   if (is_bool)
@@ -645,6 +822,11 @@ spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
                fill_defs[index][call_idx] = new_def;
                _mesa_hash_table_insert(remap_table, original_def, new_def);
             }
+         }
+
+         if (resume_merges && !merged_selector) {
+            ralloc_free(resume_merges[call_idx]);
+            resume_merges[call_idx] = NULL;
          }
 
          nir_builder *b = &before;
@@ -1995,8 +2177,14 @@ nir_lower_shader_calls(nir_shader *shader,
    /* Save the start point of the call stack in scratch */
    unsigned start_call_scratch = shader->scratch_size;
 
+   /* No pass between spill insertion and cloning changes the CFG. Each
+    * resume inherits the producer blocks identified at its own call. */
+   BITSET_WORD **resume_merges = NULL;
+   if (options->remat_merged_ray_inputs && shader->info.stage == MESA_SHADER_RAYGEN)
+      resume_merges = rzalloc_array(NULL, BITSET_WORD *, num_calls);
+
    NIR_PASS(_, shader, spill_ssa_defs_and_lower_shader_calls,
-            num_calls, options);
+            num_calls, options, resume_merges);
 
    NIR_PASS(_, shader, nir_opt_remove_phis);
 
@@ -2008,6 +2196,16 @@ nir_lower_shader_calls(nir_shader *shader,
    nir_shader **resume_shaders = ralloc_array(mem_ctx, nir_shader *, num_calls);
    for (unsigned i = 0; i < num_calls; i++) {
       resume_shaders[i] = nir_shader_clone(mem_ctx, shader);
+      if (resume_merges && resume_merges[i]) {
+         nir_function_impl *resume = nir_shader_get_entrypoint(resume_shaders[i]);
+         nir_metadata_require(resume, nir_metadata_block_index);
+         nir_foreach_block(block, resume) {
+            if (!BITSET_TEST(resume_merges[i], block->index))
+               continue;
+            nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+            nir_cf_node_as_if(prev)->control = nir_selection_control_flatten;
+         }
+      }
 
       /* Give them a recognizable name */
       resume_shaders[i]->info.name =
@@ -2067,7 +2265,15 @@ nir_lower_shader_calls(nir_shader *shader,
       NIR_PASS(_, resume_shaders[i], nir_lower_stack_to_scratch,
                options->address_format);
       nir_opt_cse(resume_shaders[i]);
+      if (resume_merges && resume_merges[i]) {
+         const nir_opt_peephole_select_options select = {0};
+         bool progress;
+         do {
+            progress = nir_opt_peephole_select(resume_shaders[i], &select);
+         } while (progress);
+      }
    }
+   ralloc_free(resume_merges);
 
    *resume_shaders_out = resume_shaders;
    *num_resume_shaders_out = num_calls;

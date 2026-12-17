@@ -119,6 +119,8 @@ lvp_image_create(VkDevice _device,
       }
 
       template.format = lvp_vk_format_to_pipe_format(format);
+      if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR)
+         template.bind |= PIPE_BIND_LINEAR;
 
       bool is_ds = util_format_is_depth_or_stencil(template.format);
 

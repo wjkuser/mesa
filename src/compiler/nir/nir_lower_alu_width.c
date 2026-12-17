@@ -159,7 +159,8 @@ lower_fdot(nir_alu_instr *alu, nir_builder *builder)
 
    nir_def *prev = NULL;
    for (int i = 0; i < num_components; i++) {
-      int channel = reverse_order ? num_components - 1 - i : i;
+      unsigned channel = nir_dot_channel(builder, alu->def.bit_size,
+                                         num_components, i, reverse_order);
       nir_alu_instr *instr = nir_alu_instr_create(
          builder->shader, prev ? nir_op_ffma : nir_op_fmul);
       nir_alu_ssa_dest_init(instr, 1, alu->def.bit_size);

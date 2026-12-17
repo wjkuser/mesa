@@ -799,8 +799,15 @@ static nir_def *
 lvp_load_trace_ray_command_field(nir_builder *b, uint32_t command_offset,
                                  uint32_t num_components, uint32_t bit_size)
 {
+#ifdef VP_HACKRTCORE
+   /* The dispatch dimensions and SBT bases/strides are launch constants.
+    * The computed SBT record address still names global memory. */
+   return nir_load_uniform(b, num_components, bit_size, nir_imm_int(b, 0),
+                           .base = command_offset, .range = num_components * (bit_size / 8));
+#else
    return nir_load_ssbo(b, num_components, bit_size, nir_imm_int(b, 0),
                         nir_imm_int(b, command_offset), .access = ACCESS_NON_WRITEABLE);
+#endif
 }
 
 struct lvp_sbt_entry {
@@ -913,6 +920,9 @@ struct lvp_ray_tracing_pipeline_compiler {
    nir_variable *callable_pc;
 #ifdef VP_HACKRTCORE
    bool unified_calls;
+   bool nested_traces;
+   bool fixed_payload;
+   uint32_t payload_offset;
    bool structured; /* Context of the function currently being lowered. */
    nir_variable *structured_callable_pc;
    nir_variable *return_target;
@@ -922,6 +932,8 @@ struct lvp_ray_tracing_pipeline_compiler {
    nir_variable *raygen_pc, *raygen_resume;
    nir_variable *trace_args[11];
    unsigned isec_attribute_words;
+   unsigned trace_extra_leaves;
+   unsigned any_hit_entries;
 #endif
 
    uint32_t raygen_size;
@@ -943,6 +955,7 @@ struct lvp_suspend {
    nir_def *args[11];
    struct hash_table *sites;
    struct hash_table *ends;
+   struct hash_table *loop_site;
 };
 
 /* Guard the straight-line region before a marker or a nested scope.
@@ -962,6 +975,88 @@ lvp_guard_region(nir_builder *b, struct lvp_suspend *s, nir_cursor start,
 }
 
 static void
+lvp_save_trace(nir_builder *b, struct lvp_suspend *s,
+               nir_intrinsic_instr *trace, unsigned id)
+{
+   b->cursor = nir_before_instr(&trace->instr);
+   for (unsigned i = 0; i < ARRAY_SIZE(s->args); ++i)
+      nir_store_reg(b, trace->src[i].ssa, s->args[i]);
+   nir_store_reg(b, nir_imm_int(b, id), s->pc);
+   nir_instr_remove(&trace->instr);
+}
+
+/* A single suspension with a straight-line continuation at a loop latch
+ * resumes directly at the latch. Moving the return path to the preheader
+ * avoids dispatching through the branch and the loop header a second time.
+ * A conditional suspension shares a latch with the non-tracing path. Only
+ * register operations and arithmetic can be duplicated on that edge. */
+static bool
+lvp_resume_latch(nir_builder *b, struct lvp_suspend *s,
+                 nir_cf_node **scope, unsigned id)
+{
+   nir_cf_node *loop = *scope;
+   struct hash_entry *entry = _mesa_hash_table_search(s->loop_site, loop);
+   if (!entry || !entry->data ||
+       nir_loop_has_continue_construct(nir_cf_node_as_loop(loop)))
+      return false;
+
+   nir_cf_node *marker = entry->data;
+   nir_block *resume = nir_cf_node_as_block(nir_cf_node_next(marker));
+   if (nir_cf_node_next(&resume->cf_node) || nir_block_ends_in_jump(resume))
+      return false;
+
+   nir_block *tail = NULL;
+   if (marker->parent != loop) {
+      nir_cf_node *arm = marker->parent;
+      if (arm->type != nir_cf_node_if || arm->parent != loop)
+         return false;
+      tail = nir_cf_node_as_block(nir_cf_node_next(arm));
+      if (nir_cf_node_next(&tail->cf_node))
+         return false;
+      nir_foreach_instr(ins, tail) {
+         if (ins->type == nir_instr_type_alu || ins->type == nir_instr_type_load_const)
+            continue;
+         if (ins->type != nir_instr_type_intrinsic)
+            return false;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+         if (op != nir_intrinsic_load_reg && op != nir_intrinsic_store_reg)
+            return false;
+      }
+   }
+
+   nir_intrinsic_instr *trace = _mesa_hash_table_search(s->sites, marker)->data;
+   if (nir_cf_node_next(&trace->instr.block->cf_node) != marker ||
+       nir_block_last_instr(trace->instr.block) != &trace->instr)
+      return false;
+
+   nir_cf_list body;
+   b->cursor = nir_cf_extract(&body, nir_before_cf_node(loop), nir_after_cf_node(loop));
+   /* The marker's predicate dominates both normal and resumed entries. */
+   nir_if *region = nir_push_if(b, nir_cf_node_as_if(marker)->condition.ssa);
+   nir_push_if(b, nir_ieq_imm(b, nir_load_reg(b, s->pc), id));
+   nir_store_reg(b, nir_imm_int(b, 0), s->pc);
+   nir_foreach_instr_safe(ins, resume) {
+      nir_instr_move(b->cursor, ins);
+      b->cursor = nir_after_instr(ins);
+   }
+   if (tail) {
+      struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+      nir_foreach_instr(ins, tail)
+         nir_builder_instr_insert(b, nir_instr_clone_deep(b->shader, ins, remap));
+      _mesa_hash_table_destroy(remap, NULL);
+   }
+   nir_pop_if(b, NULL);
+   b->cursor = nir_cf_reinsert(&body, b->cursor);
+   nir_pop_if(b, region);
+   *scope = &region->cf_node;
+
+   nir_cf_node_remove(marker);
+   lvp_save_trace(b, s, trace, id);
+   nir_jump(b, nir_jump_return);
+   return true;
+}
+
+static void
 lvp_resume_list(nir_builder *b, struct lvp_suspend *s, struct exec_list *list)
 {
    /* Entries delimit the regions which can be skipped when resuming. */
@@ -978,16 +1073,13 @@ lvp_resume_list(nir_builder *b, struct lvp_suspend *s, struct exec_list *list)
          struct hash_entry *site = _mesa_hash_table_search(s->sites, node);
          if (site) {
             nir_intrinsic_instr *trace = site->data;
-            b->cursor = nir_before_instr(&trace->instr);
-            for (unsigned i = 0; i < ARRAY_SIZE(s->args); ++i)
-               nir_store_reg(b, trace->src[i].ssa, s->args[i]);
-            nir_store_reg(b, nir_imm_int(b, last), s->pc);
-            nir_instr_remove(&trace->instr);
+            lvp_save_trace(b, s, trace, last);
             b->cursor = nir_after_cf_node(node);
             nir_def *pc = nir_load_reg(b, s->pc);
             nir_store_reg(b, nir_bcsel(b, nir_ieq_imm(b, pc, last), nir_imm_int(b, 0), pc), s->pc);
          } else if (node->type == nir_cf_node_loop) {
-            lvp_resume_list(b, s, &nir_cf_node_as_loop(node)->body);
+            if (!lvp_resume_latch(b, s, &node, last))
+               lvp_resume_list(b, s, &nir_cf_node_as_loop(node)->body);
          } else {
             nir_if *nif = nir_cf_node_as_if(node);
             /* The branch must read the saved predicate on re-entry, even
@@ -1034,6 +1126,7 @@ lvp_suspend_trace_loops(nir_shader *shader)
    struct lvp_suspend s = {
       .sites = _mesa_pointer_hash_table_create(NULL),
       .ends = _mesa_pointer_hash_table_create(NULL),
+      .loop_site = _mesa_pointer_hash_table_create(NULL),
    };
    struct util_dynarray calls;
    util_dynarray_init(&calls, NULL);
@@ -1080,8 +1173,12 @@ lvp_suspend_trace_loops(nir_shader *shader)
       nir_pop_if(&b, marker);
       _mesa_hash_table_insert(s.sites, &marker->cf_node, *call);
       ++index;
-      for (nir_cf_node *p = &marker->cf_node; p != &body->cf_node; p = p->parent)
+      for (nir_cf_node *p = &marker->cf_node; p != &body->cf_node; p = p->parent) {
+         if (p->type == nir_cf_node_loop)
+            _mesa_hash_table_insert(s.loop_site, p,
+               _mesa_hash_table_search(s.ends, p) ? NULL : &marker->cf_node);
          _mesa_hash_table_insert(s.ends, p, (void *)index);
+      }
    }
    nir_foreach_block(block, impl) {
       if (block == nir_start_block(impl))
@@ -1155,6 +1252,7 @@ finish:
    util_dynarray_fini(&calls);
    _mesa_hash_table_destroy(s.sites, NULL);
    _mesa_hash_table_destroy(s.ends, NULL);
+   _mesa_hash_table_destroy(s.loop_site, NULL);
 }
 
 static bool
@@ -1191,19 +1289,27 @@ lvp_trace_can_exit_loop(nir_block *call, nir_cf_node *loop)
    return found;
 }
 
-/* Raygen prepares the origin and unnormalized direction before testing
- * the trace loop. Leave normalization and the trace itself conditional. */
-static bool
+/* Preserve the ray expressions already available before the loop test.
+ * Raygen defers normalization and range calculation until the first trace.
+ * Inline queries also prepare the normalized direction and upper bound. */
+bool
 lvp_keep_ray_inputs(nir_shader *shader)
 {
-   if (shader->info.stage != MESA_SHADER_RAYGEN)
+   bool query = shader->info.stage == MESA_SHADER_COMPUTE;
+   if (!query && shader->info.stage != MESA_SHADER_RAYGEN)
       return false;
+   nir_intrinsic_op call = query ? nir_intrinsic_rq_initialize : nir_intrinsic_trace_ray;
+   /* Source indices for origin, direction, and (inline) t_max. */
+   const unsigned rq_args[] = {4, 6, 7};
+   const unsigned rt_args[] = {6, 8};
+   const unsigned *args = query ? rq_args : rt_args;
+   unsigned count = query ? ARRAY_SIZE(rq_args) : ARRAY_SIZE(rt_args);
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    bool progress = false;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic ||
-             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_trace_ray)
+             nir_instr_as_intrinsic(instr)->intrinsic != call)
             continue;
          nir_cf_node *loop = block->cf_node.parent;
          while (loop && loop->type != nir_cf_node_loop)
@@ -1213,10 +1319,11 @@ lvp_keep_ray_inputs(nir_shader *shader)
          nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(loop));
          nir_builder b = nir_builder_at(nir_after_block(pre));
          nir_intrinsic_instr *trace = nir_instr_as_intrinsic(instr);
-         for (unsigned arg = 6; arg <= 8; arg += 2) {
-            for (unsigned i = 0; i < 3; ++i) {
+         for (unsigned n = 0; n < count; ++n) {
+            unsigned arg = args[n];
+            for (unsigned i = 0; i < trace->src[arg].ssa->num_components; ++i) {
                nir_scalar s = nir_scalar_resolved(trace->src[arg].ssa, i);
-               if (arg == 8 && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fdiv) {
+               if (!query && arg == 8 && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fdiv) {
                   nir_scalar d = nir_scalar_chase_alu_src(s, 1);
                   if (nir_scalar_is_alu(d) && nir_scalar_alu_op(d) == nir_op_fsqrt)
                      s = nir_scalar_chase_alu_src(s, 0);
@@ -1227,6 +1334,45 @@ lvp_keep_ray_inputs(nir_shader *shader)
                nir_use(&b, nir_channel(&b, s.def, s.comp));
                progress = true;
             }
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* A nested traversal replaces the incoming ray. Move invariant system
+ * values to stage entry before choosing the continuation spill set. SSA
+ * liveness now keeps exactly the parent inputs needed after the trace. */
+static bool
+lvp_preserve_parent_inputs(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_load_ray_t_min:
+         case nir_intrinsic_load_ray_t_max:
+         case nir_intrinsic_load_ray_world_origin:
+         case nir_intrinsic_load_ray_world_direction:
+         case nir_intrinsic_load_ray_instance_custom_index:
+         case nir_intrinsic_load_primitive_id:
+         case nir_intrinsic_load_ray_geometry_index:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_ray_flags:
+         case nir_intrinsic_load_ray_hit_kind:
+         case nir_intrinsic_load_ray_world_to_object:
+         case nir_intrinsic_load_ray_object_to_world:
+         case nir_intrinsic_load_ray_object_origin:
+         case nir_intrinsic_load_ray_object_direction:
+         case nir_intrinsic_load_cull_mask:
+         case nir_intrinsic_load_ray_triangle_vertex_positions:
+            progress |= nir_instr_move(nir_before_impl(impl), instr);
+            break;
+         default:
+            break;
          }
       }
    }
@@ -1615,20 +1761,85 @@ lvp_has_any_hit(struct lvp_pipeline *pipeline)
    return false;
 }
 
+/* Library handles are device-wide. Map them to this pipeline's linked stages.
+ * Slot zero is the null any-hit target. A shader reused by several groups
+ * has a single entry, just as when shader handles are created. */
+static bool
+first_any_hit_binding(const struct lvp_pipeline *pipeline, unsigned slot)
+{
+   const struct lvp_ray_tracing_group *group = pipeline->rt.groups + slot;
+   if (group->ahit_index == VK_SHADER_UNUSED_KHR)
+      return false;
+   for (unsigned j = 0; j < slot; ++j)
+      if (pipeline->rt.groups[j].handle.any_hit == group->handle.any_hit)
+         return false;
+   return true;
+}
+
+#ifdef VP_HACKRTCORE
+static uint64_t
+any_hit_entry(const struct lvp_ray_tracing_group *group)
+{
+   return ((uint64_t)group->handle.any_hit << 32) | group->ahit_index;
+}
+
+static bool
+lvp_init_any_hit_table(nir_shader *shader, struct lvp_ray_tracing_pipeline_compiler *compiler)
+{
+   const struct lvp_pipeline *pipeline = compiler->pipeline;
+   size_t count = 1;
+   for (unsigned i = 0; i < pipeline->rt.group_count; ++i)
+      count += first_any_hit_binding(pipeline, i);
+   if (count == 1)
+      return true;
+   if (count > UINT32_MAX / sizeof(uint64_t))
+      return false;
+   /* Created before any stages are inlined into the new pipeline shader. */
+   assert(!shader->constant_data_size);
+   uint64_t *table = rzalloc_array(shader, uint64_t, count);
+   if (!table)
+      return false;
+   shader->constant_data = table;
+   shader->constant_data_size = count * sizeof(*table);
+   compiler->any_hit_entries = count;
+   unsigned slot = 1;
+   for (unsigned i = 0; i < pipeline->rt.group_count; ++i)
+      if (first_any_hit_binding(pipeline, i))
+         table[slot++] = any_hit_entry(pipeline->rt.groups + i);
+   return true;
+}
+#endif
+
 static void
 lvp_call_any_hit(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler,
                  nir_def *target)
 {
+#ifdef VP_HACKRTCORE
+   if (!compiler->any_hit_entries)
+      return;
+   /* Native procedural reports issue a dependent global target lookup on
+    * the SBT selector. Keep it at the report, including a null selector. */
+   nir_def *slot = nir_imm_int(b, 0);
+   unsigned next = 1;
+   for (unsigned i = 0; i < compiler->pipeline->rt.group_count; ++i) {
+      const struct lvp_ray_tracing_group *group = compiler->pipeline->rt.groups + i;
+      if (first_any_hit_binding(compiler->pipeline, i))
+         slot = nir_bcsel(b, nir_ieq_imm(b, target, group->handle.any_hit),
+                          nir_imm_int(b, next++), slot);
+   }
+   target = nir_load_constant(b, 1, 64, nir_imul_imm(b, slot, sizeof(uint64_t)),
+                              .range = compiler->any_hit_entries * sizeof(uint64_t),
+                              .align_mul = sizeof(uint64_t));
+#endif
    for (unsigned i = 0; i < compiler->pipeline->rt.group_count; ++i) {
       struct lvp_ray_tracing_group *group = &compiler->pipeline->rt.groups[i];
-      if (group->ahit_index == VK_SHADER_UNUSED_KHR)
+      if (!first_any_hit_binding(compiler->pipeline, i))
          continue;
-      bool seen = false;
-      for (unsigned j = 0; j < i; ++j)
-         seen |= compiler->pipeline->rt.groups[j].handle.any_hit == group->handle.any_hit;
-      if (seen)
-         continue;
+#ifdef VP_HACKRTCORE
+      nir_push_if(b, nir_ieq_imm(b, target, any_hit_entry(group)));
+#else
       nir_push_if(b, nir_ieq_imm(b, target, group->handle.any_hit));
+#endif
       lvp_call_ray_tracing_stage(b, compiler,
          compiler->pipeline->rt.stages[group->ahit_index]->nir);
       nir_pop_if(b, NULL);
@@ -1906,7 +2117,8 @@ lvp_trace_ray_query(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *co
    variable->data.ray_query = true;
    nir_def *query = &nir_build_deref_var(b, variable)->def;
    nir_rq_initialize(b, query, scene,
-                    nir_ior_imm(b, flags, VX_RT_FLAG_TRACE_PIPELINE | VX_RT_FLAG_READ_HIT_DATA),
+                    nir_ior_imm(b, flags, VX_RT_FLAG_TRACE_PIPELINE | VX_RT_FLAG_READ_HIT_DATA |
+                                (compiler->trace_extra_leaves << VX_RT_FLAG_EXTRA_LEAVES_SHIFT)),
                     mask, origin, tmin, direction, tmax);
    struct lvp_ray_traversal_args args = { .data = compiler };
    struct lvp_ray_flags ray_flags = {
@@ -1916,6 +2128,11 @@ lvp_trace_ray_query(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *co
     * the callback loop. Later proceeds resume the returned traversal. */
    nir_push_if(b, nir_rq_proceed(b, 1, query));
    nir_push_loop(b);
+   /* Traversal can commit a nearer opaque triangle before yielding a
+    * candidate. RayTmax in the intersection shader and the report test
+    * both consume the current bound, including a previous local hit. */
+   nir_store_var(b, state->tmax,
+      lvp_rtu_query_value(b, query, nir_ray_query_value_intersection_t, true), 1);
    lvp_rtu_instance(b, state, query, scene, false);
    struct lvp_leaf_intersection leaf = {
       .primitive_id = lvp_rtu_query_value(b, query, nir_ray_query_value_intersection_primitive_index, false),
@@ -2044,8 +2261,9 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
    nir_def *stack_ptr = nir_load_var(b, state->stack_ptr);
 #ifdef VP_HACKRTCORE
    if (compiler->unified_calls && !compiler->structured) {
-      lvp_push_call_frame(b, compiler, stack_size,
-                          nir_load_var(b, compiler->raygen_resume), payload);
+      if (!compiler->nested_traces)
+         lvp_push_call_frame(b, compiler, stack_size,
+                             nir_load_var(b, compiler->raygen_resume), payload);
    } else
 #endif
    {
@@ -2380,11 +2598,19 @@ lvp_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
    /* Ray tracing instructions */
 #ifdef VP_HACKRTCORE
    case nir_intrinsic_rt_trace_ray:
-      if (!raygen) {
+      if (!raygen && !compiler->nested_traces) {
          lvp_trace_ray(b, compiler, intr);
          nir_store_var(b, lvp_callable_pc(compiler),
             nir_imm_int(b, resume_base + nir_intrinsic_call_idx(intr)), 1);
          break;
+      }
+      if (compiler->nested_traces) {
+         /* The selected stage owns the caller's frame. Save its return
+          * target before the common traversal loop consumes the ray. */
+         uint32_t size = raygen ? compiler->raygen_size : nir_intrinsic_stack_size(intr);
+         lvp_push_call_frame(b, compiler, size,
+                             nir_imm_int(b, resume_base + nir_intrinsic_call_idx(intr)),
+                             intr->src[10].ssa);
       }
       for (unsigned i = 0; i < ARRAY_SIZE(compiler->trace_args); ++i)
          nir_store_var(b, compiler->trace_args[i], intr->src[i].ssa,
@@ -2594,7 +2820,12 @@ lvp_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    /* Internal system values */
    case nir_intrinsic_load_shader_call_data_offset_lvp:
-      def = nir_load_var(b, state->shader_call_data_offset);
+#ifdef VP_HACKRTCORE
+      if (compiler->fixed_payload && !raygen)
+         def = nir_imm_int(b, compiler->payload_offset - compiler->raygen_size);
+      else
+#endif
+         def = nir_load_var(b, state->shader_call_data_offset);
       break;
    default:
       return false;
@@ -2840,6 +3071,33 @@ lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
 }
 #endif
 
+#ifdef VP_HACKRTCORE
+/* Vulkan application metadata selects a driver compilation context. Use the
+ * measured trace policy for that context without matching client names to
+ * compiler optimizations in the driver. */
+static bool
+lvp_trace_loop_policy(struct lvp_device *device, bool *suspend)
+{
+   const struct vk_app_info *app = &device->instance->vk.app_info;
+   const char *application = getenv("HACKRTCORE_TRACE_APPLICATION");
+   const char *engine = getenv("HACKRTCORE_TRACE_ENGINE");
+   const char *versions = getenv("HACKRTCORE_TRACE_VERSIONS");
+   const char *loop = getenv("HACKRTCORE_TRACE_LOOP");
+   char expected[40];
+   snprintf(expected, sizeof(expected), "%u/%u/%u", app->app_version,
+            app->engine_version, app->api_version);
+   if (!application || strcmp(application, app->app_name ? app->app_name : "") ||
+       !engine || strcmp(engine, app->engine_name ? app->engine_name : "") ||
+       !versions || strcmp(versions, expected) ||
+       !loop || (strcmp(loop, "continue") && strcmp(loop, "reconverge"))) {
+      mesa_loge("RT compiler profile missing or incompatible with VkApplicationInfo");
+      return false;
+   }
+   *suspend = !strcmp(loop, "continue");
+   return true;
+}
+#endif
+
 static void
 lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
                                  const VkRayTracingPipelineCreateInfoKHR *create_info)
@@ -2851,6 +3109,7 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    nir_builder *b = &_b;
 
 #ifdef VP_HACKRTCORE
+   b->shader->num_uniforms = sizeof(VkTraceRaysIndirectCommand2KHR);
    /* Single-SM validation launches one subgroup. A full GPU uses the
     * raygen distribution unit measured with native launch IDs. */
    const char *threads = getenv("HACKRTCORE_RAYGEN_THREADS");
@@ -2874,6 +3133,12 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       .flags = vk_rt_pipeline_create_flags(create_info),
       .max_trace_depth = create_info->maxPipelineRayRecursionDepth,
    };
+#ifdef VP_HACKRTCORE
+   if (!lvp_init_any_hit_table(b->shader, &compiler)) {
+      ralloc_free(b->shader);
+      return;
+   }
+#endif
    compiler.callables = calloc(pipeline->rt.stage_count, sizeof(*compiler.callables));
    lvp_ray_tracing_state_init(b->shader, &compiler.state);
    util_dynarray_init(&compiler.functions, NULL);
@@ -2881,16 +3146,25 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
                                               glsl_uint_type(), "callable_pc");
 #ifdef VP_HACKRTCORE
    /* A common dispatcher lets completed shader-call subgroups resume their
-    * callers while other subgroups still have pending calls. Nested traces
-    * require a separate saved ray-state frame and use the recursive path. */
+    * callers while other subgroups still have pending calls. A nested
+    * trace saves the active continuation before issuing its child. */
    bool has_callable = false;
+   bool nested_trace = false;
+   bool other_trace = false;
    bool has_flat_raygen = false;
+   bool has_structured_raygen = false;
    compiler.structured_callable_pc = compiler.callable_pc;
    compiler.unified_calls = create_info->maxPipelineRayRecursionDepth <= 1;
    for (unsigned i = 0; i < pipeline->rt.stage_count; ++i) {
       nir_shader *stage = pipeline->rt.stages[i]->nir;
       has_callable |= stage->info.stage == MESA_SHADER_CALLABLE;
       if (stage->info.stage == MESA_SHADER_INTERSECTION) {
+         const char *width = getenv("HACKRTCORE_TRACE_LEAF_GROUP");
+         if (!width || width[0] < '1' || width[0] > '3' || width[1]) {
+            mesa_loge("Missing or invalid compiler trace leaf group");
+            abort();
+         }
+         compiler.trace_extra_leaves = width[0] - '1';
          nir_foreach_variable_with_modes(attr, stage, nir_var_ray_hit_attrib) {
             unsigned size = glsl_get_explicit_size(attr->type, false);
             assert(size <= LVP_RAY_HIT_ATTRIBS_SIZE);
@@ -2901,23 +3175,77 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       if (stage->info.stage == MESA_SHADER_RAYGEN) {
          compiler.callables[i].structured = lvp_needs_structured_trace_calls(stage);
          has_flat_raygen |= !compiler.callables[i].structured;
+         has_structured_raygen |= compiler.callables[i].structured;
          continue;
       }
       nir_foreach_function_impl(impl, stage) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
                if (instr->type == nir_instr_type_intrinsic &&
-                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_trace_ray)
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_trace_ray) {
                   compiler.unified_calls = false;
+                  if (stage->info.stage == MESA_SHADER_CLOSEST_HIT || stage->info.stage == MESA_SHADER_MISS)
+                     nested_trace = true;
+                  else
+                     other_trace = true;
+               }
             }
          }
       }
    }
    bool leaf_raygen = compiler.unified_calls && !has_callable;
+   bool suspend_loops = false;
+   const char *merged = getenv("HACKRTCORE_TRACE_MERGED_INPUTS");
+   if (!merged || (strcmp(merged, "spill") && strcmp(merged, "recompute"))) {
+      mesa_loge("Missing or invalid ray input continuation policy");
+      abort();
+   }
+   if (leaf_raygen && has_structured_raygen &&
+       !lvp_trace_loop_policy(pipeline->device, &suspend_loops)) {
+      util_dynarray_fini(&compiler.functions);
+      free(compiler.callables);
+      ralloc_free(b->shader);
+      return;
+   }
+   /* Nested closest-hit and miss shaders use the same lane dispatcher
+    * as their raygen caller. Structured raygen loops and callable stacks
+    * have independent lifetimes and keep their own dispatch paths. */
+   compiler.nested_traces = nested_trace && !other_trace && has_flat_raygen &&
+      !has_callable && !has_structured_raygen && !pipeline->rt.dynamic_stack_size;
    compiler.unified_calls &= has_flat_raygen;
+   compiler.unified_calls |= compiler.nested_traces;
    /* One non-nested frame can remain in registers, like raygen live values.
     * Nested callable frames retain independently addressed stack storage. */
-   if (compiler.unified_calls && !has_callable) {
+   if (compiler.unified_calls && !has_callable && !compiler.nested_traces) {
+      /* Every reachable raygen uses the same fixed frame. If its calls
+       * also share a payload address, the callee receives that value
+       * directly in its frame. Constant payload and attribute slots can
+       * then stay in registers through intersection and closest-hit. */
+      bool same = !has_structured_raygen;
+      bool seen = false;
+      for (unsigned i = 0; i < pipeline->rt.stage_count; ++i) {
+         nir_shader *rg = pipeline->rt.stages[i]->nir;
+         if (rg->info.stage != MESA_SHADER_RAYGEN)
+            continue;
+         nir_foreach_block(block, nir_shader_get_entrypoint(rg)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic != nir_intrinsic_trace_ray)
+                  continue;
+               if (!nir_src_is_const(in->src[10])) {
+                  same = false;
+                  continue;
+               }
+               uint32_t offset = nir_src_as_uint(in->src[10]);
+               same &= !seen || compiler.payload_offset == offset;
+               compiler.payload_offset = offset;
+               seen = true;
+            }
+         }
+      }
+      compiler.fixed_payload = same && seen;
       compiler.register_frame = nir_variable_create(b->shader, nir_var_shader_temp,
          glsl_uvec4_type(), "trace_return_frame");
       compiler.register_frame_data = nir_variable_create(b->shader, nir_var_shader_temp,
@@ -2989,6 +3317,9 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
          .address_format = nir_address_format_32bit_offset,
          .stack_alignment = 16,
          .localized_loads = true,
+#ifdef VP_HACKRTCORE
+         .remat_merged_ray_inputs = !strcmp(merged, "recompute"),
+#endif
       };
       lvp_prepare_continuation_predicates(callable->stage);
       /* Resolve each component before deciding continuation liveness. A vector
@@ -3002,14 +3333,39 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       NIR_PASS_V(callable->stage, nir_opt_dce);
       callable->spill_base = callable->stage->scratch_size;
 #ifdef VP_HACKRTCORE
+      if (compiler.nested_traces &&
+          (stage->info.stage == MESA_SHADER_CLOSEST_HIT || stage->info.stage == MESA_SHADER_MISS)) {
+         NIR_PASS(_, callable->stage, lvp_preserve_parent_inputs);
+         NIR_PASS(_, callable->stage, nir_opt_cse);
+      }
       NIR_PASS(_, callable->stage, lvp_keep_ray_inputs);
-      if (leaf_raygen && callable->structured)
+      /* Keeping the original loop lets the SIMT join collect its exits.
+       * Suspension advances returning lanes directly to their next trace. */
+      if (suspend_loops && callable->structured)
          lvp_suspend_trace_loops(callable->stage);
       if (!callable->structured)
 #endif
          nir_lower_shader_calls(callable->stage, &options, &callable->resumes,
                                 &callable->resume_count, callable->stage);
 #ifdef VP_HACKRTCORE
+      /* Stack packing gives each suspension its own layout. Retain the
+       * largest frame, including calls made after a prior suspension. */
+      if (compiler.nested_traces && stage->info.stage != MESA_SHADER_RAYGEN) {
+         unsigned bytes = callable->stage->scratch_size;
+         for (unsigned j = 0; j <= callable->resume_count; ++j) {
+            nir_shader *part = j ? callable->resumes[j - 1] : callable->stage;
+            nir_foreach_block(block, nir_shader_get_entrypoint(part)) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+                  if (in->intrinsic == nir_intrinsic_rt_trace_ray)
+                     bytes = MAX2(bytes, nir_intrinsic_stack_size(in));
+               }
+            }
+         }
+         callable->stage->scratch_size = bytes;
+      }
       if (compiler.return_target && !compiler.resume_uses_record) {
          for (unsigned j = 0; j < callable->resume_count; ++j) {
             nir_foreach_block(block, nir_shader_get_entrypoint(callable->resumes[j])) {
@@ -3243,12 +3599,12 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    NIR_PASS(_, b->shader, nir_lower_returns);
 
 #ifdef VP_HACKRTCORE
-   /* Inline depth-1 TraceRay stages before vars-to-SSA. Keeping stage
-    * boundaries as NIR functions until after SSA leaves the merged ray state
-    * live across too many control-flow joins and forces it to scratch. A
-    * depth-1 TraceRay pipeline needs no nested TraceRay continuation. Callable
-    * continuations retain their explicit nir_lower_shader_calls frames. */
-   if (create_info->maxPipelineRayRecursionDepth <= 1) {
+   /* The nested trace graph is already bounded by trace_depth. Inline
+    * statically addressed stages before localizing shader temporaries so
+    * values in the parent ray stay in SSA across the child call. Callable
+    * frames and dynamically addressed stacks retain their own storage. */
+   if (create_info->maxPipelineRayRecursionDepth <= 1 ||
+       (!compiler.callable_size && !pipeline->rt.dynamic_stack_size)) {
       nir_foreach_function(func, b->shader) {
          if (!func->is_entrypoint)
             func->should_inline = true;
@@ -3284,27 +3640,21 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       MIN2(create_info->maxPipelineRayRecursionDepth, 1) * MAX3(compiler.chit_size, compiler.miss_size, compiler.isec_size + compiler.ahit_size) +
       MAX2(0, (int)create_info->maxPipelineRayRecursionDepth - 1) * MAX2(compiler.chit_size, compiler.miss_size) + 2 * compiler.callable_size;
 #ifdef VP_HACKRTCORE
-   if (compiler.unified_calls && !compiler.register_frame)
+   if (compiler.nested_traces) {
+      /* One header per suspending caller. The last frame can hold a
+       * terminal hit, miss, or an intersection / any-hit pair. */
+      uint32_t depth = create_info->maxPipelineRayRecursionDepth;
+      uint32_t size = MAX2(compiler.chit_size, compiler.miss_size);
+      pipeline->rt.stack_size = ALIGN(compiler.raygen_size, 16) +
+         depth * LVP_CALL_FRAME_HEADER_SIZE + MAX2(0, (int)depth - 1) * ALIGN(size, 16) +
+         MAX2(size, compiler.isec_size + compiler.ahit_size);
+   } else if (compiler.unified_calls && !compiler.register_frame) {
       pipeline->rt.stack_size += LVP_CALL_FRAME_HEADER_SIZE;
+   }
 #endif
    b->shader->scratch_size += pipeline->rt.stack_size;
 
    lvp_shader_optimize(b->shader);
-
-#ifdef VP_HACKRTCORE
-   /* Keep cross-stage state in scratch before inlining stage functions. */
-   if (create_info->maxPipelineRayRecursionDepth > 1 &&
-       !compiler.callable_size && !pipeline->rt.dynamic_stack_size) {
-      nir_foreach_function(func, b->shader) {
-         if (!func->is_entrypoint)
-            func->should_inline = true;
-      }
-      NIR_PASS(_, b->shader, nir_inline_functions);
-      nir_remove_non_entrypoints(b->shader);
-      NIR_PASS(_, b->shader, nir_opt_copy_prop_vars);
-      lvp_shader_optimize(b->shader);
-   }
-#endif
 
 #ifdef VP_HACKRTCORE
    /* Fully inlined shader-call data is private to this invocation. Recover

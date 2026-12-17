@@ -703,6 +703,10 @@ intrinsic("vortex_rt_cb_ret", src_comp=[1])                  # cb_ret(src[0]=act
 intrinsic("vortex_rt_continue", src_comp=[1,1,1])
 
 # Explicit query handle and candidate/committed attribute banks.
+# Capture the dynamic control inputs at RayQuery initialization. The
+# compiler may eliminate unused captures but may not speculate them.
+intrinsic("vortex_rt_query_inputs", src_comp=[1, 3], dest_comp=4, bit_sizes=[32],
+          flags=[CAN_ELIMINATE])
 intrinsic("vortex_rt_event_wait", src_comp=[1], dest_comp=1)
 intrinsic("vortex_rt_action", src_comp=[1,1], dest_comp=1)
 intrinsic("vortex_rt_set", src_comp=[1], indices=[BASE])

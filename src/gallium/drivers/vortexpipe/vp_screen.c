@@ -586,6 +586,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 
    /* Open the Vortex device once, held for the screen's lifetime. */
    uint32_t ndev = 0;
+   uint64_t nc = 0;
    if (vx_device_count(&ndev) == VX_SUCCESS && ndev > 0 &&
        vx_device_open(0, &vps->dev) == VX_SUCCESS) {
       vp_dbg("vortexpipe: opened Vortex device 0 of %u", ndev);
@@ -596,6 +597,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
       uint64_t nt = 0, nw = 0, isa = 0;
       if (vx_device_query(vps->dev, VX_CAPS_NUM_THREADS, &nt) == VX_SUCCESS &&
           vx_device_query(vps->dev, VX_CAPS_NUM_WARPS,   &nw) == VX_SUCCESS &&
+          vx_device_query(vps->dev, VX_CAPS_NUM_CORES,   &nc) == VX_SUCCESS && nc &&
           vx_device_query(vps->dev, VX_CAPS_ISA_FLAGS,   &isa) == VX_SUCCESS) {
          if (!vp_init_compiler_target(&vps->target, nt, VX_ISA_ARCH(isa))) {
             vx_device_release(vps->dev);
@@ -656,6 +658,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    vps->compiler_options->lower_integer_division = true;
    vps->compiler_options->lower_ffma32 = false;
    vps->compiler_options->lower_ffma64 = false;
+   vps->compiler_options->dot_yx_fma32 = true;
    screen->get_compiler_options = vp_get_compiler_options;
 
    screen->context_create      = vp_context_create;
@@ -701,6 +704,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #endif
       caps->subgroup_sizes = vps->target.warp_size;
       caps->max_subgroups  = vps->hw_num_warps;
+      caps->max_compute_units = (unsigned)nc;
    }
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for

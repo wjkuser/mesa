@@ -231,16 +231,18 @@ struct lp_texture_handle {
 
 struct lp_descriptor {
    union {
-      struct {
-         struct lp_jit_texture texture;
-         struct lp_jit_sampler sampler;
-      };
-      struct {
-         struct lp_jit_image image;
-      };
+      struct lp_jit_texture texture;
+      struct lp_jit_image image;
       struct lp_jit_buffer buffer;
       uint64_t accel_struct;
    };
+
+   struct lp_jit_sampler sampler;
+
+   /* The format's function table can serve both roles. Store the active
+    * one outside the resource union, in the gap before the pointer.
+    */
+   uint8_t sampled_image;
 
    /* Store sample/image functions in the same location since some d3d12 games
     * rely on mismatched descriptor types with null descriptors.

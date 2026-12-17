@@ -206,6 +206,7 @@ struct lp_static_texture_state
    unsigned level_zero_only:1;
    unsigned tiled:1;
    unsigned tiled_samples:5;
+   unsigned needs_pitch:1;  /**< Linear access or a writable image alias. */
 };
 
 

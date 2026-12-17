@@ -943,8 +943,13 @@ lvp_enqueue_build_as(VkCommandBuffer commandBuffer,
       const VkAccelerationStructureGeometryKHR *geometry =
          info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
       cmd->geometries[j].primitive_count = ranges[j].primitiveCount;
-      if (ranges[j].primitiveCount)
+      if (ranges[j].primitiveCount) {
          cmd->geometries[j].data = vk_fill_geometry_data(info->type, first_id, j, geometry, &ranges[j]);
+         if ((geometry->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+              geometry->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR) &&
+             (geometry->flags & VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR))
+            cmd->geometries[j].data.geometry_id |= LVP_GEOMETRY_NO_DUPLICATE_ANY_HIT;
+      }
       first_id += ranges[j].primitiveCount;
    }
    cmd->leaf_count = first_id;

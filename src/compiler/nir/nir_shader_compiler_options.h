@@ -287,6 +287,11 @@ typedef struct nir_shader_compiler_options {
    /** lower fdot to fmul and fsum/fadd. */
    bool lower_fdot;
 
+   /* Form a relaxed FP32 dot product with a rounded Y product, then
+    * accumulate X and the remaining components using fused multiply-add.
+    */
+   bool dot_yx_fma32;
+
    /* Does the native fdot instruction replicate its result for four
     * components?  If so, then opt_algebraic_late will turn all fdotN
     * instructions into fdotN_replicated instructions.

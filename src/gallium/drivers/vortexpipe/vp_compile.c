@@ -7,7 +7,7 @@
  * Drives the existing Vortex device toolchain on the kernel module
  * vp_nir_to_llvm emits: llvm-vortex's clang compiles + links the IR
  * (riscv32 or riscv64, +xvortex) against the KMU device kernel
- * library (libvortex2.a) and the baremetal libc/compiler-rt, then
+ * library (libvortex-shader.a) and the baremetal libc/compiler-rt, then
  * vxbin.py packages the ELF into a .vxbin. First cut: fork/exec the
  * tools via system(); moving in-process is a later optimization
  * (§3 n.4).
@@ -15,7 +15,7 @@
  * Paths come from VORTEX_HOME (the Vortex tree) and TOOLDIR (the
  * $HOME/tools install root) -- the meson-baked defaults below,
  * overridable by the VORTEX_HOME / VORTEX_TOOLDIR env vars. The
- * Vortex out-of-tree build dir (where libvortex2.a is built) is
+ * Vortex out-of-tree build dir (where libvortex-shader.a is built) is
  * VORTEX_HOME/build by convention; VORTEX_BUILD overrides it for
  * trees configured under a differently named build dir (e.g. the
  * CI build32/build64).
@@ -196,7 +196,7 @@ vp_compile_vxbin(const struct vp_compiler_target *gpu, const char *llvm_ir, unsi
    const char *crt_a   = is64 ? "libclang_rt.builtins-riscv64.a"
                               : "libclang_rt.builtins-riscv32.a";
 
-   /* Build dir holding libvortex2.a -- VORTEX_HOME/build by default. */
+   /* Build dir holding libvortex-shader.a -- VORTEX_HOME/build by default. */
    char bd_buf[512];
    const char *bd = getenv("VORTEX_BUILD");
    if (!bd || !*bd) {
@@ -246,10 +246,13 @@ vp_compile_vxbin(const struct vp_compiler_target *gpu, const char *llvm_ir, unsi
                linker, libc, libcrt, startup_addr, link_gfx_sw ? 1 : 0, code_model);
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       key = vp_hash(key, llvm_ir, strlen(llvm_ir));
-      char inputs[3][1024];
+      char inputs[6][1024];
       snprintf(inputs[0], sizeof inputs[0], "%s/sw/kernel/scripts/vxbin.py", vh);
       snprintf(inputs[1], sizeof inputs[1], "%s/llvm-vortex/lib/libLLVMRISCVCodeGen.so", td);
       snprintf(inputs[2], sizeof inputs[2], "%s/llvm-vortex/lib/libLLVMRISCVDesc.so", td);
+      snprintf(inputs[3], sizeof inputs[3], "%s/sw/kernel/libvortex-shader.a", bd);
+      snprintf(inputs[4], sizeof inputs[4], "%s/sw/kernel/scripts/%s", vh, linker);
+      snprintf(inputs[5], sizeof inputs[5], "%s/sw/kernel/scripts/shader.ld", vh);
       for (unsigned i = 0; i < ARRAY_SIZE(inputs); ++i) {
          size_t size;
          void *data = read_blob(inputs[i], &size);
@@ -340,8 +343,8 @@ vp_compile_vxbin(const struct vp_compiler_target *gpu, const char *llvm_ir, unsi
             "-fdata-sections -ffunction-sections -fuse-ld=lld "
             "%s %s "
             "-Wl,-Bstatic,--gc-sections,-T,%s/sw/kernel/scripts/%s,"
-            "--defsym=STARTUP_ADDR=0x%llx "
-            "%s/sw/kernel/libvortex2.a "
+            "-T,%s/sw/kernel/scripts/shader.ld,--defsym=STARTUP_ADDR=0x%llx "
+            "%s/sw/kernel/libvortex-shader.a "
             "-L%s/%s/lib -lm -lc "
             "%s/%s/lib/baremetal/%s "
             "-o %s 2>%s/clang.log",
@@ -352,7 +355,7 @@ vp_compile_vxbin(const struct vp_compiler_target *gpu, const char *llvm_ir, unsi
             simt_options,
             code_model,
             p_ll, gfx_seg,
-            vh, linker,
+            vh, linker, vh,
             startup_addr,
             bd,
             td, libc,

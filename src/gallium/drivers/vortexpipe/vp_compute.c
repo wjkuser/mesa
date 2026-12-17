@@ -184,8 +184,6 @@ static void *create_compute_state(struct pipe_context *pipe,
       NIR_PASS(_, nir, nir_zero_initialize_shared_memory, nir->info.shared_size, 16);
    }
    cso->lmem_size = nir->info.shared_size;
-   /* Taking a scratch pointer preserves per-invocation private storage. */
-   cso->scratch_private = true;
    vp_dbg("vortexpipe: compile %p: %s", (void *)cso,
           nir->info.name ? nir->info.name : "compute");
    vp_scan_descriptors(nir, cso->descs, &cso->num_descs);
@@ -265,6 +263,13 @@ static void set_shader_buffers(struct pipe_context *pipe, enum pipe_shader_type 
    ctx->lp_set_shader_buffers(pipe, shader, start, count, buffers, writable);
 }
 
+/* DCR bit 0 starts a new instruction fetch epoch after transfer. Bit 1
+ * consumes the first raygen in that epoch, possibly after compute work. */
+enum {
+   VP_FETCH_AFTER_TRANSFER = 1u,
+   VP_FIRST_RAYGEN = 2u,
+};
+
 static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
    struct vp_context *ctx = vp_reg_get(pipe);
@@ -285,12 +290,12 @@ static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *
       mesa_loge("vortexpipe: raygen image compilation failed");
       abort();
    }
-   if (ctx->transfer_pending) {
-      /* The compute transfer probe measures dispatches without a raygen
-       * pipeline. A raygen launch after readback refetches from L2. */
-      if (vx_dcr_write(ctx->dev, VX_DCR_BASE_CACHE_FLUSH, info->raygen ? 3 : 1) != 0)
+   const uint8_t pending = ctx->transfer_pending &
+      (VP_FETCH_AFTER_TRANSFER | (info->raygen ? VP_FIRST_RAYGEN : 0u));
+   if (pending) {
+      if (vx_dcr_write(ctx->dev, VX_DCR_BASE_CACHE_FLUSH, pending) != 0)
          abort();
-      ctx->transfer_pending = false;
+      ctx->transfer_pending &= ~pending;
    }
    struct pipe_transfer *maps[VP_MAX_CBUFS] = { 0 };
    struct vp_const_buffer cbufs[VP_MAX_CBUFS] = { 0 };
@@ -316,19 +321,26 @@ static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *
          .host = host + buffer->buffer_offset,
          .size = buffer->buffer_size,
          .slot = i,
+#ifdef VP_HACKRTCORE
+         .trace_cmd = info->raygen && i == 0,
+#endif
       };
    }
    vp_screen_resident_dirty_all(pipe->screen);
    vp_dbg("vortexpipe: dispatch %u shader=%p grid=%u,%u,%u block=%u,%u,%u shared=%u",
           ctx->launches, (void *)cso, grid[0], grid[1], grid[2],
           info->block[0], info->block[1], info->block[2], cso->lmem_size);
+   if (info->variable_private_mem > UINT32_MAX - cso->scratch_size) {
+      mesa_loge("vortexpipe: private thread storage size overflow");
+      abort();
+   }
    bool ok = vp_launch(pipe->screen, ctx->dev, image->data, image->size,
                        &image->module, &image->kernel,
                        cbufs, cso->descs, cso->num_descs,
                        ssbos, count, grid, info->block, info->grid_base,
                        cso->lmem_size,
                        cso->scratch_size + info->variable_private_mem,
-                       cso->scratch_private, screen->has_rtu);
+                       vp_image_registers(image), screen->has_rtu);
    for (unsigned i = 0; i < VP_MAX_CBUFS; i++)
       if (maps[i])
          pipe_buffer_unmap(pipe, maps[i]);
@@ -350,7 +362,7 @@ static void copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
 {
    struct vp_context *ctx = vp_reg_get(pipe);
    ctx->lp_resource_copy_region(pipe, dst, level, x, y, z, src, src_level, box);
-   ctx->transfer_pending = true;
+   ctx->transfer_pending = VP_FETCH_AFTER_TRANSFER | VP_FIRST_RAYGEN;
 }
 
 static void clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
@@ -358,7 +370,7 @@ static void clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
 {
    struct vp_context *ctx = vp_reg_get(pipe);
    ctx->lp_clear_buffer(pipe, res, offset, size, value, value_size);
-   ctx->transfer_pending = true;
+   ctx->transfer_pending = VP_FETCH_AFTER_TRANSFER | VP_FIRST_RAYGEN;
 }
 
 static uint64_t create_texture_handle(struct pipe_context *pipe,

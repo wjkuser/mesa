@@ -124,6 +124,8 @@ lp_sampler_static_texture_state(struct lp_static_texture_state *state,
       state->target = view->target;
 
    state->res_target = texture->target;
+   state->needs_pitch = view->is_tex2d_from_buf ||
+                        (texture->bind & (PIPE_BIND_SHADER_IMAGE | PIPE_BIND_LINEAR));
 
    state->pot_width = util_is_power_of_two_or_zero(texture->width0);
    state->pot_height = util_is_power_of_two_or_zero(texture->height0);

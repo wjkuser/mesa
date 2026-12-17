@@ -16,7 +16,6 @@ struct vp_cso {
    unsigned budget;
    unsigned lmem_size;
    unsigned scratch_size;
-   bool scratch_private;
    struct vp_desc descs[VP_MAX_DESCS];
    unsigned num_descs;
 };
@@ -40,7 +39,7 @@ struct vp_context {
                                        const struct pipe_sampler_state *);
    struct hash_table *texture_functions;
    unsigned launches;
-   bool transfer_pending;
+   uint8_t transfer_pending;
 };
 
 #endif

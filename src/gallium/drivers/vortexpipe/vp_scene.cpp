@@ -9,9 +9,20 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+
+extern "C" unsigned
+vp_instance_blas_stride(void)
+{
+   const char *step = std::getenv("HACKRTCORE_RTU_INSTANCE_BLAS_STRIDE");
+   if (step && !std::strcmp(step, "8")) return 8;
+   if (step && !std::strcmp(step, "64")) return 64;
+   std::fputs("Missing or invalid instance BLAS pointer stride\n", stderr);
+   std::abort();
+}
 
 namespace {
 using namespace vortex::rtu;
@@ -24,7 +35,37 @@ public:
    std::unordered_map<const void *, Blas> blases;
    BvhLayout layout = BvhLayout::from_environment();
    std::vector<uint8_t> bytes = std::vector<uint8_t>(RTU_BVH_SCENE_HDR_BYTES);
-   std::vector<std::array<uint8_t, RTU_INSTANCE_METADATA_BYTES>> instances;
+   struct Instance {
+      // The pipeline ABI also exposes the two transforms as consecutive matrices.
+      std::array<uint8_t, RTU_INSTANCE_METADATA_BYTES> matrices_and_state{};
+      uint64_t blas = 0;
+      uint32_t custom = 0;
+   };
+   std::vector<Instance> instances;
+
+   void write_instance_fields()
+   {
+      if (instances.empty()) return;
+      const size_t stride = vp_instance_blas_stride();
+      const bool grouped = stride == sizeof(uint64_t);
+      const size_t group = RTU_INSTANCE_GROUP_COUNT;
+      const size_t n = instances.size();
+      const size_t length = grouped ? ((n + group - 1) / group) * RTU_INSTANCE_GROUP_BYTES : n * stride;
+      if (length > RTU_BVH_MAX_SCENE_BYTES - RTU_AS_METADATA_OFFSET)
+         throw std::runtime_error("instance metadata exceeds scene address space");
+      bytes.resize(RTU_AS_METADATA_OFFSET + length, 0);
+      auto *table = bytes.data() + RTU_AS_METADATA_OFFSET;
+      for (size_t i = 0; i < n; ++i) {
+         auto *base = table + (grouped ? i / group * RTU_INSTANCE_GROUP_BYTES : i * stride);
+         const auto &entry = instances[i];
+         const auto slot = i % group;
+         memcpy(base + (grouped ? RTU_INSTANCE_GROUP_BLAS + slot * stride : 0), &entry.blas, 8);
+         memcpy(base + (grouped ? RTU_INSTANCE_GROUP_CUSTOM + slot * stride : 8), &entry.custom, 4);
+         memcpy(base + (grouped ? RTU_INSTANCE_GROUP_OTW + slot * 48 : 16),
+                entry.matrices_and_state.data(), 48);
+      }
+   }
+
    Blas relocate_blas(const void *source)
    {
       auto found = blases.find(source);
@@ -67,6 +108,7 @@ public:
          memcpy(&bh, b.payload.data(), sizeof(bh));
          return std::pair(ah.geometry_index, ah.prim_base) < std::pair(bh.geometry_index, bh.prim_base);
       });
+      write_instance_fields();
       uint32_t root = vortex::raytrace::append_bvh(primitives, layout, bytes, {}, static_fast_trace);
       if (root == UINT32_MAX)
          throw std::runtime_error("RTU BVH exceeds leaf address range");
@@ -91,6 +133,7 @@ public:
       const void *source = base + (id & ~7u);
       if ((id & 7u) == lvp_bvh_node_triangle) {
          const auto &tri = *static_cast<const lvp_bvh_triangle_node *>(source);
+         primitive.no_duplicate_any_hit = (tri.geometry_id_and_flags & LVP_GEOMETRY_NO_DUPLICATE_ANY_HIT) != 0;
          for (unsigned a = 0; a < 3; ++a) {
             primitive.mn[a] = std::min({tri.coords[0][a], tri.coords[1][a], tri.coords[2][a]});
             primitive.mx[a] = std::max({tri.coords[0][a], tri.coords[1][a], tri.coords[2][a]});
@@ -143,12 +186,15 @@ public:
       case lvp_bvh_node_aabb: {
          const auto &src = *static_cast<const lvp_bvh_aabb_node *>(source);
          bytes.resize((bytes.size() + 15) & ~size_t(15), 0);
+         const uint32_t geometry = src.geometry_id_and_flags & RTU_BVH_RECORD_GEOMETRY_MASK;
+         const bool opaque = src.geometry_id_and_flags & LVP_GEOMETRY_OPAQUE;
+         const bool unique = src.geometry_id_and_flags & LVP_GEOMETRY_NO_DUPLICATE_ANY_HIT;
          uint32_t offset = append(VxBvhLeafHeader{
             RTU_BVH_KIND_LEAF_PROC | (1u << RTU_BVH_COUNT_SHIFT),
-            src.geometry_id_and_flags & 0x0fffffffu,
-            (src.geometry_id_and_flags & LVP_GEOMETRY_OPAQUE) ? 1u : 0u,
-            src.primitive_id});
-         append(src.primitive_id);
+            geometry, opaque ? RTU_BVH_FLAG_OPAQUE : 0u, src.primitive_id});
+         append(rtu_bvh_primitive_record{
+            src.primitive_id, geometry | (opaque ? RTU_BVH_RECORD_OPAQUE : 0u) |
+                              (unique ? RTU_BVH_RECORD_NO_DUPLICATE : 0u)});
          return offset;
       }
       case lvp_bvh_node_instance: {
@@ -169,12 +215,14 @@ public:
                               (native_flags << RTU_INST_FLAGS_SHIFT);
          if (instances.size() <= src.instance_id)
             instances.resize(src.instance_id + 1);
-         auto &metadata = instances[src.instance_id];
+         auto &entry = instances[src.instance_id];
+         entry.blas = blas.address;
+         entry.custom = instance.custom_id;
+         auto &metadata = entry.matrices_and_state;
          memcpy(metadata.data(), src.otw_matrix.values, 48);
          memcpy(metadata.data() + 48, src.wto_matrix.values, 48);
          uint32_t sbt_offset = flags & 0xffffffu;
          memcpy(metadata.data() + RTU_INSTANCE_METADATA_SBT_OFFSET, &sbt_offset, 4);
-         memcpy(metadata.data() + RTU_INSTANCE_METADATA_CUSTOM_OFFSET, &instance.custom_id, 4);
          bytes.resize((bytes.size() + 15) & ~size_t(15), 0);
          const char *record_bytes = std::getenv("HACKRTCORE_RTU_INSTANCE_RECORD_BYTES");
          if (record_bytes && !std::strcmp(record_bytes, "64") &&
@@ -211,7 +259,7 @@ try {
    uint32_t root = scene.build(acceleration_structure);
    uint32_t table = scene.bytes.size();
    for (const auto &instance : scene.instances)
-      scene.append(instance);
+      scene.append(instance.matrices_and_state);
    uint32_t header[] = {root, RTU_SCENE_KIND_BVH_WIDE, uint32_t(scene.bytes.size()), table};
    memcpy(scene.bytes.data(), header, sizeof(header));
    *size = scene.bytes.size();

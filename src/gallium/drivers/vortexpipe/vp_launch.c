@@ -17,13 +17,13 @@
 #define _GNU_SOURCE
 #include "vp_launch.h"
 #include "vortex.h"
-#include "launch_constants.h"
 #include "vp_memory.h"
 #include "vp_texture.h"
 #include "llvmpipe/lp_texture_handle.h"
 #include "vp_private.h"        /* vp_screen_resident_addr */
 #ifdef VP_HACKRTCORE
 #include "vp_scene.h"
+#include <vulkan/vulkan_core.h>
 #endif
 #ifndef VP_COMPUTE_ONLY
 #include "gfx_fs_desc_abi.h"
@@ -58,7 +58,7 @@
 
 /* A buffer descriptor's lp_jit_buffer occupies the first bytes of its
  * struct lp_descriptor slot: the data pointer at +0 (8 bytes), the
- * byte size at +8 (4 bytes). VP_DESC_STRIDE lives in vp_launch.h. */
+ * byte size at +8 (4 bytes). */
 #define VP_JIT_BUF_PTR   0
 #define VP_JIT_BUF_SIZE  8
 
@@ -125,8 +125,8 @@ vp_as_reserve(struct vp_as_ctx *c)
    return true;
 }
 
-/* A derived AS image belongs to its source allocation. Compare the complete
- * transcode so TLAS and referenced BLAS updates both refresh device contents. */
+/* Derived traversal and sampled images belong to their source allocations.
+ * Refresh the device copy whenever the complete transcode changes. */
 struct vp_as_resident {
    uintptr_t source;
    uint8_t *bytes;
@@ -805,7 +805,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
           const struct vp_ssbo *ssbos, uint32_t num_ssbos,
           const uint32_t grid[3], const uint32_t block[3],
           const uint32_t grid_base[3],
-          uint32_t lmem_size, uint32_t scratch_size, bool scratch_private, bool has_rtu)
+          uint32_t lmem_size, uint32_t scratch_size, unsigned registers, bool has_rtu)
 {
    bool ok = false;
    vx_queue_h  q    = NULL;
@@ -825,24 +825,62 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    uint32_t    n_sbt = 0;
    uint8_t    *cmd_copy[VP_MAX_SSBO]  = { 0 };  /* mutable trace-command copies */
    struct vp_as_ctx asc = { .ok = true };       /* acceleration-structure BVHs */
-   uint8_t    *stage = NULL;
-
-   uint32_t offsets[VP_MAX_CBUFS];
-   uint32_t desc_bytes = 0;
-   for (unsigned i = 0; i < VP_MAX_CBUFS; i++) {
-      offsets[i] = desc_bytes;
-      desc_bytes += (cbufs[i].size + 15u) & ~15u;
+   /* The compute launch record contains the fixed argument table followed by
+    * the pushed bytes. Descriptor sets are relocated separately. Keep a
+    * single host allocation alive through the last asynchronous transfer. */
+   /* Indexed sampling loads one word per descriptor slot. Keep these words
+    * contiguous immediately before each set, in reverse index order. Other
+    * descriptors retain their Vulkan offsets from the set base. */
+   bool sampled[VP_MAX_CBUFS] = { false };
+   for (uint32_t j = 0; j < num_descs; ++j) {
+      if (descs[j].cbuf_index >= VP_MAX_CBUFS)
+         return false;
+      if (descs[j].kind == VP_DESC_TEXTURE_SET) {
+         if (!descs[j].cbuf_index)
+            return false;
+         sampled[descs[j].cbuf_index] = true;
+      }
    }
-   if (desc_bytes) {
-      stage = calloc(1, desc_bytes);
-      if (!stage) {
-         mesa_loge("vortexpipe: launch: constant-buffer staging OOM");
+   uint32_t offsets[VP_MAX_CBUFS];
+   uint64_t total = 0;
+   for (unsigned i = 0; i < VP_MAX_CBUFS; i++) {
+      if (sampled[i]) {
+         const unsigned slots = cbufs[i].size / sizeof(struct lp_descriptor);
+         total += ALIGN(slots * sizeof(uint32_t), 16u);
+      }
+      if (total > UINT32_MAX)
+         return false;
+      offsets[i] = total;
+      total += ALIGN((uint64_t)cbufs[i].size, 16u);
+   }
+   if (total > UINT32_MAX)
+      return false;
+   size_t header = VP_ARG_PUSH_SLOT * sizeof(uint64_t);
+#ifdef VP_HACKRTCORE
+   for (uint32_t s = 0; s < num_ssbos; s++) {
+      if (!ssbos[s].trace_cmd)
+         continue;
+      if (ssbos[s].slot || !ssbos[s].host ||
+          ssbos[s].size < sizeof(VkTraceRaysIndirectCommand2KHR)) {
+         mesa_loge("vortexpipe: invalid trace launch command");
          return false;
       }
-      for (unsigned i = 0; i < VP_MAX_CBUFS; i++)
-         if (cbufs[i].size)
-            memcpy(stage + offsets[i], cbufs[i].host, cbufs[i].size);
+      header += ALIGN(sizeof(VkTraceRaysIndirectCommand2KHR), 16);
    }
+#endif
+   const uint32_t push_bytes = ALIGN(cbufs[0].size, 16u);
+   const uint32_t desc_bytes = total - push_bytes;
+   if (total > SIZE_MAX - header)
+      return false;
+   uint64_t *argblk = calloc(1, header + total);
+   if (!argblk) {
+      mesa_loge("vortexpipe: launch: constant-buffer staging OOM");
+      return false;
+   }
+   uint8_t *stage = (uint8_t *)argblk + header;
+   for (unsigned i = 0; i < VP_MAX_CBUFS; i++)
+      if (cbufs[i].size)
+         memcpy(stage + offsets[i], cbufs[i].host, cbufs[i].size);
 
    vx_queue_info_t qi = {
       .struct_size = sizeof(qi), .next = NULL,
@@ -876,28 +914,14 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
     *  - VP_DESC_IMAGE: copy the storage image into device memory,
     *    rewrite lp_jit_image.base, read back after the launch. */
    for (uint32_t i = 0; i < num_descs; i++) {
-      if (descs[i].cbuf_index >= VP_MAX_CBUFS)
-         goto done;
       if (descs[i].kind == VP_DESC_TEXTURE_SET) {
          unsigned set = descs[i].cbuf_index;
-         for (uint32_t offset = 0; offset + sizeof(struct lp_descriptor) <= cbufs[set].size;
-              offset += VP_DESC_STRIDE) {
-            /* The function table is shared by views of the same format.
-             * A sampled view can therefore enable sampling on a storage
-             * image's table. Keep the image ABI at its declared slot. */
-            bool storage = false;
-            for (uint32_t j = 0; j < num_descs; j++) {
-               if (descs[j].kind == VP_DESC_IMAGE && descs[j].cbuf_index == set &&
-                   descs[j].offset == offset) {
-                  storage = true;
-                  break;
-               }
-            }
-            if (storage)
-               continue;
+         for (uint64_t offset = 0; offset + sizeof(struct lp_descriptor) <= cbufs[set].size;
+              offset += sizeof(struct lp_descriptor)) {
             struct lp_descriptor src;
             memcpy(&src, (const char *)cbufs[set].host + offset, sizeof(src));
-            if (!src.functions || vp_reg_get(src.functions) != src.functions)
+            if (src.sampled_image != 1 || !src.functions ||
+                vp_reg_get(src.functions) != src.functions)
                continue;
             struct lp_texture_functions *functions = src.functions;
             if (!functions->sampled)
@@ -915,17 +939,27 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
             }
             if (!src.texture.base)
                goto done;
-            vx_buffer_h buffer;
-            uint32_t buffer_offset;
-            bool dirty;
-            descriptor.texture.base = vp_screen_resident_addr(screen, src.texture.base, bytes,
-                                             &buffer, &buffer_offset, &dirty);
-            if (!descriptor.texture.base)
-               goto done;
-            if (dirty) {
-               VP_CHECK(vx_enqueue_write(q, buffer, buffer_offset, src.texture.base,
-                                         bytes, 0, NULL, NULL), "upload sampled image");
-               vp_screen_resident_clean(screen, src.texture.base, bytes);
+            if (descriptor.texture.pitched) {
+               vx_buffer_h buffer;
+               uint32_t buffer_offset;
+               bool dirty;
+               descriptor.texture.base = vp_screen_resident_addr(screen, src.texture.base, bytes,
+                                                   &buffer, &buffer_offset, &dirty);
+               if (!descriptor.texture.base)
+                  goto done;
+               if (dirty) {
+                  VP_CHECK(vx_enqueue_write(q, buffer, buffer_offset, src.texture.base,
+                                            bytes, 0, NULL, NULL), "upload sampled image");
+                  vp_screen_resident_clean(screen, src.texture.base, bytes);
+               }
+            } else {
+               uint8_t *packed = vp_pack_sampled_image(&descriptor.texture, &src.texture, &bytes);
+               if (!packed)
+                  goto done;
+               descriptor.texture.base = vp_as_resident_address(&asc, src.texture.base,
+                                                                  packed, bytes);
+               if (!descriptor.texture.base)
+                  goto done;
             }
             memcpy(stage + offsets[set] + offset, &descriptor, sizeof(descriptor));
          }
@@ -1036,30 +1070,51 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_buffer_create(dev, desc_bytes, 0, &dbuf),
                "vx_buffer_create(descriptors)");
       VP_CHECK(vx_buffer_address(dbuf, &desc_dev), "vx_buffer_address(descriptors)");
-      VP_CHECK(vx_enqueue_write(q, dbuf, 0, stage, desc_bytes, 0, NULL, NULL),
+      for (unsigned i = VP_CBUF_SET0; i < VP_MAX_CBUFS; ++i) {
+         if (!sampled[i]) continue;
+         const uint64_t base = desc_dev + (offsets[i] - push_bytes);
+         for (unsigned j = 0; j < cbufs[i].size / sizeof(struct lp_descriptor); ++j) {
+            uint64_t address = base + j * sizeof(struct lp_descriptor);
+            if (address > UINT32_MAX) goto done;
+            uint32_t handle = address;
+            memcpy(stage + offsets[i] - (j + 1) * sizeof(handle), &handle, sizeof(handle));
+         }
+      }
+      VP_CHECK(vx_enqueue_write(q, dbuf, 0, stage + push_bytes, desc_bytes, 0, NULL, NULL),
                "vx_enqueue_write(descriptors)");
    }
 
-   /* arg block: i64[VP_ARG_SLOTS]; slot 1 -> set-0 descriptor buffer.
-    * In the current vortex2 API the runtime stages the arg blob into a
-    * scratch slot at launch time — we pass it inline via args_host
-    * instead of allocating an args buffer. */
-   uint64_t argblk[VP_ARG_SLOTS] = { 0 };
-   if (scratch_private) scratch_size = ALIGN(scratch_size, 64);
-   argblk[VP_ARG_SCRATCH_STRIDE] = scratch_size;
    if (scratch_size) {
       uint64_t nt, nw, nc;
       VP_CHECK(vx_device_query(dev, VX_CAPS_NUM_THREADS, &nt), "scratch threads");
       VP_CHECK(vx_device_query(dev, VX_CAPS_NUM_WARPS, &nw), "scratch warps");
       VP_CHECK(vx_device_query(dev, VX_CAPS_NUM_CORES, &nc), "scratch cores");
-      VP_CHECK(vx_buffer_create(dev, scratch_size * nt * nw * nc,
-                               scratch_private ? VX_MEM_PRIVATE : 0, &scratch),
+      /* The dispatcher takes the lowest available warp in each register
+       * partition. No warp beyond the partition's register capacity can
+       * become active. Keep the entire per-thread slot for each usable ID. */
+      const struct vp_screen *vps = vp_reg_get(screen);
+      const struct vp_compiler_target *gpu = &vps->target;
+      if (!registers || !gpu->partitions || !gpu->granule || nt != gpu->warp_size ||
+          registers > gpu->max_words || scratch_size > UINT32_MAX - 63) {
+         mesa_loge("vortexpipe: invalid private storage layout");
+         goto done;
+      }
+      const uint64_t per_warp = DIV_ROUND_UP(registers * nt, gpu->granule) * gpu->granule;
+      const uint64_t per_partition = gpu->words / gpu->partitions / per_warp;
+      const uint64_t used = MIN2(nw, per_partition * gpu->partitions);
+      if (!used || (nw - used) * nt > UINT32_MAX) {
+         mesa_loge("vortexpipe: invalid resident warp limit");
+         goto done;
+      }
+      scratch_size = ALIGN(scratch_size, 64);
+      argblk[VP_ARG_SCRATCH_STRIDE] = ((nw - used) * nt << 32) | scratch_size;
+      VP_CHECK(vx_buffer_create_private(dev, nt * used * nc, scratch_size, &scratch),
                "allocate shader scratch");
       VP_CHECK(vx_buffer_address(scratch, &argblk[VP_ARG_SCRATCH]), "scratch address");
    }
-   for (unsigned i = 0; i < VP_MAX_CBUFS; i++)
+   for (unsigned i = 1; i < VP_MAX_CBUFS; i++)
       if (cbufs[i].size)
-         argblk[i] = desc_dev + offsets[i];
+         argblk[i] = desc_dev + (offsets[i] - push_bytes);
    /* vkCmdDispatchBase base offset -> gl_WorkGroupID (added in-shader). */
    if (grid_base) {
       argblk[VP_ARG_GRID_BASE_XY] = (uint64_t)grid_base[0]
@@ -1073,13 +1128,17 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       unsigned slot = ssbos[s].slot;
       if (slot >= VP_MAX_SSBO || !ssbos[s].host || !ssbos[s].size)
          continue;
-      /* The RT trace-ray command buffer (VkTraceRaysIndirectCommand2KHR)
-       * embeds SBT shader-record *device addresses* that lavapipe fills with
-       * HOST pointers -- the megashader dereferences the raygen record on-
-       * device to select the raygen (gld==raygen-id) and would read garbage.
-       * Copy each present SBT record to device memory and rewrite its pointer
-       * in a private copy of the command buffer before upload. */
       const void *upload = ssbos[s].host;
+#if defined(VP_COMPUTE_ONLY) && defined(VP_HACKRTCORE)
+      /* In the compute runtime application device addresses are resident
+       * through vp_memory_transfer. Keep each SBT record at its device address. */
+      if (ssbos[s].trace_cmd) {
+         memcpy(argblk + VP_ARG_PUSH_SLOT, upload, sizeof(VkTraceRaysIndirectCommand2KHR));
+         continue;
+      }
+#else
+      /* The graphics runtime supplies host addresses for shader records.
+       * Relocate them before publishing the command to the device. */
       if (ssbos[s].trace_cmd && ssbos[s].size >= 96) {
          /* {device-address offset, size-field offset} for each SBT region:
           * raygen, miss, hit, callable (offsets per the Vulkan struct). */
@@ -1110,7 +1169,12 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
             memcpy(cmd_copy[slot] + sbt[r].addr_off, &rdev, sizeof rdev);
          }
          upload = cmd_copy[slot];
+#ifdef VP_HACKRTCORE
+         memcpy(argblk + VP_ARG_PUSH_SLOT, upload, sizeof(VkTraceRaysIndirectCommand2KHR));
+         continue;
+#endif
       }
+#endif
 
       VP_CHECK(vx_buffer_create(dev, ssbos[s].size, 0, &sres[slot]),
                "vx_buffer_create(ssbo)");
@@ -1129,16 +1193,12 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    vx_launch_info_t li = {
       .struct_size = sizeof(li), .next = NULL,
       .kernel = kbuf,
-      .args_host = argblk, .args_size = sizeof(argblk),
+      .args_host = argblk, .args_size = header + push_bytes,
       .ndim = ndim,
       .grid_dim  = { grid[0],  grid[1],  grid[2]  },
       .block_dim = { block[0], block[1], block[2] },
       .lmem_size = lmem_size,
    };
-   /* Bind the uploaded constant range for pre-dispatch cache preparation. */
-   VP_CHECK(vx_dcr_write(dev, VX_DCR_CONSTANT_ADDR_LO, (uint32_t)desc_dev), "constant address low");
-   VP_CHECK(vx_dcr_write(dev, VX_DCR_CONSTANT_ADDR_HI, (uint32_t)(desc_dev >> 32)), "constant address high");
-   VP_CHECK(vx_dcr_write(dev, VX_DCR_CONSTANT_BYTES, desc_bytes), "constant byte count");
    VP_CHECK(vx_enqueue_launch(q, &li, 0, NULL, NULL), "vx_enqueue_launch");
 
    /* copy every written buffer back into its host backing */
@@ -1170,7 +1230,7 @@ done:
    if (scratch) vx_buffer_release(scratch);
    /* kbuf aliases *kernel_io and stays resident; the caller releases it. */
    if (q)    vx_queue_release(q);
-   free(stage);
+   free(argblk);
    return ok;
 }
 

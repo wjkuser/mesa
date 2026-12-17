@@ -504,6 +504,10 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
    NIR_PASS(_, nir, lvp_nir_lower_sparse_residency);
 
    lvp_shader_optimize(nir);
+#ifdef VP_HACKRTCORE
+   if (nir->info.stage == MESA_SHADER_COMPUTE && pdevice->pscreen->caps.driver_ray_queries)
+      NIR_PASS(_, nir, lvp_keep_ray_inputs);
+#endif
 
    if (nir->info.stage != MESA_SHADER_VERTEX)
       nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);

@@ -561,6 +561,9 @@ struct lvp_pipeline {
 };
 
 #ifdef VP_HACKRTCORE
+bool
+lvp_keep_ray_inputs(nir_shader *shader);
+
 void *
 lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
              uint32_t depth, uint32_t grid[3]);

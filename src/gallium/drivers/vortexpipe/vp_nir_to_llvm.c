@@ -22,6 +22,7 @@
 
 #include "vp_nir_to_llvm.h"
 #include "vp_texture_abi.h"
+#include "gallivm/lp_bld_jit_types.h"
 #include "vp_compile.h"      /* vp_compiler_target */
 #include "vp_private.h"      /* vp_dbg */
 #ifndef VP_COMPUTE_ONLY
@@ -66,6 +67,8 @@
 #define VX_CSR_MHARTID         0xF14  /* device-wide physical thread id  */
 #define VX_CSR_CORE_ID         0xCC2
 #define VX_CSR_NUM_THREADS     0xFC0   /* threads per warp                 */
+#define VX_CSR_NUM_WARPS       0xFC1
+#define VX_CSR_NUM_CORES       0xFC2
 
 /* RISC-V custom-0 opcode -- vx_barrier lives here (custom-1 is graphics). */
 #define VP_RISCV_CUSTOM0       11
@@ -174,6 +177,8 @@ struct vp_tr {
    unsigned       scratch_size;
    const shader_info *shader_info;
    unsigned       trace_spill_offset;
+   LLVMValueRef   constant_data;
+   unsigned       uniform_slots; /* inline launch command, in 64-bit argument slots */
    LLVMValueRef   scratch_base; /* iptr addr of the scratch alloca, or NULL */
    LLVMBasicBlockRef entry;     /* function entry block (alloca home) */
    LLVMValueRef   tex_f32_slot; /* float[4] the float texture ABI writes, or NULL */
@@ -322,18 +327,26 @@ emit_uniform(struct vp_tr *t, LLVMValueRef value)
 
 static int vp_desc_addr_offset(nir_def *def, unsigned *cbuf_index);
 
-/* A statically selected binding points into the driver-uploaded descriptor
- * block, which is immutable and uniform during dispatch. Only the pointer
- * lives there. Accesses to the actual buffer retain their memory semantics. */
-static LLVMValueRef
-vp_buffer_base(struct vp_tr *t, nir_def *addr, LLVMValueRef pointer)
+static bool
+vp_static_descriptor(nir_def *addr)
 {
    unsigned slot = UINT_MAX;
-   bool fixed = vp_desc_addr_offset(addr, &slot) >= 0 && slot != UINT_MAX;
+   return vp_desc_addr_offset(addr, &slot) >= 0 && slot != UINT_MAX;
+}
+
+/* The driver uploads a read-only parameter block for the dispatch.
+ * The ABI fields and statically selected descriptor pointers are uniform
+ * per warp. Both their address space and invariance are required for CLD.
+ * A lane-selected slot still needs a regular load. This annotation never
+ * applies to the contents of a buffer reached through a pointer. */
+static LLVMValueRef
+vp_load_parameter(struct vp_tr *t, LLVMValueRef pointer, bool fixed,
+                  const char *name)
+{
    if (fixed)
       pointer = LLVMBuildAddrSpaceCast(t->b, pointer, LLVMPointerTypeInContext(t->ctx, 4),
-                                      "descriptor_ptr");
-   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, pointer, "ssbobase");
+                                      "parameter_ptr");
+   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, pointer, name);
    if (!fixed)
       return base;
    LLVMSetMetadata(base, LLVMGetMDKindIDInContext(t->ctx, "invariant.load", 14),
@@ -341,6 +354,35 @@ vp_buffer_base(struct vp_tr *t, nir_def *addr, LLVMValueRef pointer)
    return emit_uniform(t, base);
 }
 
+/* Vulkan push constants live in the launch record. A static access can
+ * address the word directly without first fetching a descriptor. Vertex
+ * and fragment entry points take separate constant-buffer tables. */
+static LLVMValueRef
+vp_cbuf_base(struct vp_tr *t, LLVMValueRef index, bool fixed)
+{
+   LLVMValueRef push = NULL;
+   if (t->shader_info->stage == MESA_SHADER_COMPUTE) {
+      LLVMValueRef tail = LLVMConstInt(t->i32, VP_ARG_PUSH_SLOT + t->uniform_slots, false);
+      LLVMValueRef ptr = LLVMBuildGEP2(t->b, t->i64, t->arg, &tail, 1, "");
+      push = LLVMBuildPtrToInt(t->b, ptr, t->i64, "push_base");
+      if (fixed && LLVMIsNull(index))
+         return push;
+   }
+   LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &index, 1, "");
+   LLVMValueRef base = vp_load_parameter(t, gep, fixed, "cbuf_base");
+   if (push && !fixed) {
+      LLVMValueRef zero = LLVMConstNull(LLVMTypeOf(index));
+      LLVMValueRef direct = LLVMBuildICmp(t->b, LLVMIntEQ, index, zero, "");
+      base = LLVMBuildSelect(t->b, direct, push, base, "");
+   }
+   return base;
+}
+
+static LLVMValueRef
+vp_buffer_base(struct vp_tr *t, nir_def *addr, LLVMValueRef pointer)
+{
+   return vp_load_parameter(t, pointer, vp_static_descriptor(addr), "ssbobase");
+}
 
 /* llvm.sqrt.f32 -> the RISC-V backend lowers it to the Vortex FPU fsqrt.s.
  * Declared once per module (LLVM recognises the reserved intrinsic name). */
@@ -759,9 +801,14 @@ emit_csr_read(struct vp_tr *t, unsigned csr, const char *name)
    }
    char s[32];
    int n = snprintf(s, sizeof s, "csrr $0, %u", csr);
+   /* CTA coordinates and physical thread identities are immutable for
+    * this invocation. Let the optimizer remove unused components without
+    * eliding stateful reads such as raster fragment registers. */
+   bool fixed = (csr >= VX_CSR_CTA_ID && csr <= VX_CSR_CTA_LMEM_ADDR) ||
+                csr == VX_CSR_MHARTID || csr == VX_CSR_CORE_ID;
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, NULL, 0, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, "=r", 2,
-                                      /*HasSideEffects*/ true,
+                                      /*HasSideEffects*/ !fixed,
                                       /*IsAlignStack*/ false,
                                       LLVMInlineAsmDialectATT,
                                       /*CanThrow*/ false);
@@ -1050,6 +1097,94 @@ vp_load_mem(struct vp_tr *t, unsigned bits, LLVMValueRef p, const char *nm) {
       return LLVMBuildZExt(t->b, raw, ity(t, bits), "");
    return raw;
 }
+
+static bool
+vp_aligned_ssbo_vec4(nir_intrinsic_instr *in)
+{
+   if (in->intrinsic != nir_intrinsic_load_ssbo ||
+       in->def.num_components != 4 || in->def.bit_size != 32 ||
+       !(nir_intrinsic_access(in) & ACCESS_NON_WRITEABLE) ||
+       (nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+       !vp_static_descriptor(in->src[0].ssa))
+      return false;
+
+   /* A dynamic element index can select a 16-byte vector while preserving
+    * alignment. Prove the low bits from either NIR alignment or the offset. */
+   if (nir_intrinsic_align(in) >= 16)
+      return true;
+   unsigned residue;
+   return nir_mod_analysis(nir_get_scalar(in->src[1].ssa, 0), nir_type_uint, 16, &residue) &&
+          residue == 0;
+}
+
+/* Read-only vectors with independent offsets can issue together before
+ * the first dependent instruction. Give the register allocator the whole
+ * result group so that even a dead component of an earlier load cannot
+ * alias a live output or stall a later load. The ISA still issues one
+ * memory instruction per vector. */
+static void
+vp_load_buffer_vectors(struct vp_tr *t, nir_intrinsic_instr *in,
+                       LLVMValueRef base, LLVMValueRef address)
+{
+   enum { components = 4, max_vecs = NIR_MAX_VEC_COMPONENTS / components };
+   nir_intrinsic_instr *group[max_vecs] = {in};
+   unsigned count = 1;
+   const bool immediate = nir_src_is_const(in->src[1]) && nir_src_as_uint(in->src[1]) <= 2047;
+   if (!immediate) {
+      base = address;
+   } else {
+      /* Look through arithmetic and local register moves only. Neither
+       * memory ordering nor control flow crosses a group boundary. */
+      for (nir_instr *p = nir_instr_next(&in->instr); p && count < max_vecs;
+           p = nir_instr_next(p)) {
+         if (p->type == nir_instr_type_alu || p->type == nir_instr_type_load_const)
+            continue;
+         if (p->type != nir_instr_type_intrinsic)
+            break;
+         nir_intrinsic_instr *next = nir_instr_as_intrinsic(p);
+         if (next->intrinsic == nir_intrinsic_load_reg ||
+             next->intrinsic == nir_intrinsic_store_reg)
+            continue;
+         if (!vp_aligned_ssbo_vec4(next) || !nir_src_is_const(next->src[1]) ||
+             next->src[0].ssa != in->src[0].ssa ||
+             nir_src_as_uint(next->src[1]) > 2047)
+            break;
+         group[count++] = next;
+      }
+   }
+
+   LLVMValueRef pointer = t->iptr == t->i64 ? base :
+      LLVMBuildTrunc(t->b, base, t->iptr, "");
+   const unsigned size = count * components;
+   LLVMTypeRef words[NIR_MAX_VEC_COMPONENTS];
+   char code[64 * max_vecs], constraints[4 * NIR_MAX_VEC_COMPONENTS + 16];
+   unsigned pos = 0, arg = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const unsigned off = immediate ? nir_src_as_uint(group[i]->src[1]) : 0;
+      unsigned r = i * components;
+      pos += snprintf(code + pos, sizeof(code) - pos,
+                      "vx_ld4 $%u, $%u, $%u, $%u, $%u, %u\n",
+                      r, r + 1, r + 2, r + 3, size, off);
+      for (unsigned c = 0; c < components; ++c) {
+         words[r + c] = t->f32;
+         /* The base is needed until the last instruction issues. */
+         arg += snprintf(constraints + arg, sizeof(constraints) - arg, "%s",
+                         i + 1 < count ? "=&f," : "=f,");
+      }
+   }
+   snprintf(constraints + arg, sizeof(constraints) - arg, "r,~{memory}");
+   LLVMTypeRef result = LLVMStructTypeInContext(t->ctx, words, size, false);
+   LLVMTypeRef type = LLVMFunctionType(result, &t->iptr, 1, false);
+   LLVMValueRef fn = LLVMGetInlineAsm(type, code, pos, constraints,
+      strlen(constraints), false, false, LLVMInlineAsmDialectATT, false);
+   LLVMValueRef load = LLVMBuildCall2(t->b, type, fn, &pointer, 1, "buf4");
+   for (unsigned j = 0; j < size; ++j) {
+      LLVMValueRef word = LLVMBuildExtractValue(t->b, load, j, "");
+      ssa_set(t, group[j / components]->def.index, j % components,
+              LLVMBuildBitCast(t->b, word, t->i32, ""));
+   }
+}
+
 
 /* Truncate a lane ABI value to the bit_size-wide memory element before storing,
  * so the backend emits a byte/half store rather than a full word. */
@@ -1853,12 +1988,17 @@ emit_scratch_base(struct vp_tr *t)
       LLVMValueRef index = LLVMConstInt(t->i32, VP_ARG_SCRATCH, false);
       LLVMValueRef ptr = LLVMBuildGEP2(t->b, t->i64, t->arg, &index, 1, "");
       LLVMValueRef base = LLVMBuildIntCast2(t->b,
-         LLVMBuildLoad2(t->b, t->i64, ptr, "scratch_base"), t->iptr, false, "");
+         vp_load_parameter(t, ptr, true, "scratch_base"), t->iptr, false, "");
       LLVMValueRef thread = emit_csr_read(t, VX_CSR_MHARTID, "hart");
       LLVMValueRef stride_index = LLVMConstInt(t->i32, VP_ARG_SCRATCH_STRIDE, false);
       LLVMValueRef stride_ptr = LLVMBuildGEP2(t->b, t->i64, t->arg, &stride_index, 1, "");
-      LLVMValueRef stride = LLVMBuildIntCast2(t->b,
-         LLVMBuildLoad2(t->b, t->i64, stride_ptr, "scratch_stride"), t->iptr, false, "");
+      LLVMValueRef layout = vp_load_parameter(t, stride_ptr, true, "scratch_layout");
+      LLVMValueRef stride = LLVMBuildTrunc(t->b, layout, t->i32, "scratch_stride");
+      stride = LLVMBuildIntCast2(t->b, stride, t->iptr, false, "");
+      LLVMValueRef skipped = LLVMBuildLShr(t->b, layout, LLVMConstInt(t->i64, 32, false), "");
+      skipped = LLVMBuildTrunc(t->b, skipped, t->i32, "unused_lanes");
+      LLVMValueRef core = emit_csr_read(t, VX_CSR_CORE_ID, "core");
+      thread = LLVMBuildSub(t->b, thread, LLVMBuildMul(t->b, core, skipped, ""), "private_lane");
       LLVMValueRef offset = LLVMBuildMul(t->b,
          LLVMBuildIntCast2(t->b, thread, t->iptr, false, ""),
          stride, "");
@@ -1977,14 +2117,13 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
 {
    switch (in->intrinsic) {
    case nir_intrinsic_shader_clock: {
-      /* Captured native clock2x32ARB waits on scoreboard SB0 before reading
-       * SR_CLOCK. WSYNC conservatively drains older warp instructions here;
-       * it does not model the native scoreboard's individual barrier slots. */
+      /* Preserve ordering at compilation. A timestamp has no implicit
+       * dependency on outstanding memory or arithmetic operations. */
       /* Reads in different active masks observe distinct dynamic events. */
       unsigned conv = LLVMGetEnumAttributeKindForName("convergent", 10);
       if (LLVMGetIntTypeWidth(t->iptr) == 64) {
          LLVMTypeRef type = LLVMFunctionType(t->i64, NULL, 0, false);
-         char code[] = ".insn r 11, 7, 0, x0, x0, x0\n\tcsrr $0, 0xb00",
+         char code[] = "csrr $0, 0xb00",
               constraints[] = "=r,~{memory}";
          LLVMValueRef function = LLVMGetInlineAsm(type, code, strlen(code),
             constraints, strlen(constraints), true, false, LLVMInlineAsmDialectATT, false);
@@ -1998,11 +2137,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMTypeRef fields[] = {t->i32, t->i32, t->i32};
          LLVMTypeRef result_type = LLVMStructTypeInContext(t->ctx, fields, 3, false);
          LLVMTypeRef type = LLVMFunctionType(result_type, NULL, 0, false);
-         /* Native S2UR reads the high counter word into a uniform register.
-          * Wait for that result before reading the low word; retry on rollover.
-          * 0x7e1 selects the uniform read interface, independent of its latency. */
-         char code[] = ".insn r 11, 7, 0, x0, x0, x0; "
-                       "1: csrr $0, 0x7e1; .insn r 11, 7, 0, x0, x0, x0; csrr $1, 0xb00; "
+         /* S2UR records the high word on its own scoreboard. Consume it
+          * with a discarded register move to model DEPBAR on that result,
+          * then sample the low word and retry if it wrapped. */
+         char code[] = "1: csrr $0, 0x7e1; addi zero, $0, 0; csrr $1, 0xb00; "
                        "csrr $2, 0xb80; bne $0, $2, 1b";
          char constraints[] = "=&r,=&r,=&r,~{memory}";
          LLVMValueRef function = LLVMGetInlineAsm(type, code, strlen(code),
@@ -2032,7 +2170,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             unsigned slot = (c == 2) ? VP_ARG_GRID_BASE_Z : VP_ARG_GRID_BASE_XY;
             LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg,
                (LLVMValueRef[]){ LLVMConstInt(t->i64, slot, false) }, 1, "");
-            LLVMValueRef packed = LLVMBuildLoad2(t->b, t->i64, gep, "gbase");
+            LLVMValueRef packed = vp_load_parameter(t, gep, true, "gbase");
             if (c == 1)
                packed = LLVMBuildLShr(t->b, packed, LLVMConstInt(t->i64, 32, false), "");
             LLVMValueRef off = LLVMBuildTrunc(t->b, packed, t->i32, "");
@@ -2096,7 +2234,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       break;
    }
    case nir_intrinsic_load_const_buf_base_addr_lvp: {
-      /* Base device address of constant buffer `index` = arg[index]. For the
+      /* Address of a bound constant buffer. For the
        * FS arg is the resident descriptor table: index 1 is the set-0
        * descriptor blob, which feeds the UBO/SSBO descriptor dereference; a
        * combined-image-sampler's value only feeds a vx_tex handle source
@@ -2107,8 +2245,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          break;
       }
       LLVMValueRef idx = intr_src(t, in, 0);
-      LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-      LLVMValueRef v   = LLVMBuildLoad2(t->b, t->i64, gep, "bufbase");
+      LLVMValueRef v = vp_cbuf_base(t, idx, nir_src_is_const(in->src[0]));
       ssa_set(t, in->def.index, 0, v);
       break;
    }
@@ -2117,7 +2254,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
     *
     * load_ssbo and load_ubo differ in operand 0:
     *  - load_ubo's is a constant-buffer INDEX; the descriptor lives at
-    *    arg[index] + offset and IS the value the shader wants (lavapipe
+    *    the constant buffer offset and IS the value the shader wants (lavapipe
     *    lowers an acceleration-structure read to load_ubo(cbuf,0), and
     *    the descriptor slot holds the AS device address verbatim).
     *  - load_ssbo's is the device ADDRESS of the buffer's descriptor
@@ -2131,11 +2268,12 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
     * fields rewritten from host to Vortex device addresses. */
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_load_ubo: {
-      /* The acceleration-structure address (lavapipe's unbounded ubo read) is
-       * a constant-bank operand on NVIDIA: each query uses it without a
-       * dependent load. Vortex has no constant bank, so read it once in the
-       * entry block. Other constants stay at their use: hoisting them all
-       * raises register pressure on the 32-register ISA and adds spills. */
+      if (in->intrinsic == nir_intrinsic_load_ssbo &&
+          ssa_get(t, in->def.index, 0))
+         break; /* A preceding group already emitted this read. */
+
+      /* The pipeline AS operand is reused by queries. Load it at entry,
+       * leaving other constant words close to their uses. */
       LLVMBasicBlockRef use_block = NULL;
       if (in->intrinsic == nir_intrinsic_load_ubo && t->arg &&
           nir_intrinsic_range(in) == -1 &&
@@ -2148,7 +2286,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef base;
       if (in->intrinsic == nir_intrinsic_load_ubo &&
           nir_src_bit_size(in->src[0]) == 32) {
-         /* Constant-buffer index form: base = arg[index] read directly. Push
+         /* Constant-buffer index form, including the inline compute block. Push
           * constants (load_ubo(0, off)) take this path (src[0] is the constant
           * 0); the compute acceleration-structure read load_ubo(1, 0) does too
           * (src[0] is the constant cbuf index). A UBO reached through a computed
@@ -2161,13 +2299,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             if (fixed_slot && base_use != t->entry &&
                 LLVMGetBasicBlockTerminator(t->entry))
                LLVMPositionBuilderBefore(t->b, LLVMGetBasicBlockTerminator(t->entry));
-            LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-            base = LLVMBuildLoad2(t->b, t->i64, gep, "ubobase");
-            if (fixed_slot) {
-               LLVMSetMetadata(base, LLVMGetMDKindIDInContext(t->ctx, "invariant.load", 14),
-                  LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, NULL, 0)));
-               base = emit_uniform(t, base);
-            }
+            base = vp_cbuf_base(t, idx, fixed_slot);
             if (LLVMGetInsertBlock(t->b) != base_use)
                LLVMPositionBuilderAtEnd(t->b, base_use);
          } else {
@@ -2178,13 +2310,12 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          /* Raw shader-buffer slot: a constant src[0] is a set_shader_buffers
           * binding index (not a descriptor address), so its data base is
           * arg[VP_ARG_SSBO_BASE + slot] directly — no descriptor dereference.
-          * lavapipe binds the RT trace-ray command buffer this way and reads it
-          * as load_ssbo(imm 0, off); vp_launch relocates it into that arg slot. */
+          * vp_launch relocates each raw buffer into the corresponding slot. */
          if (t->arg) {
             LLVMValueRef idx = LLVMBuildAdd(t->b, intr_src(t, in, 0),
                LLVMConstInt(t->i32, VP_ARG_SSBO_BASE, false), "ssboslot");
             LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-            base = LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase");
+            base = vp_load_parameter(t, gep, nir_src_is_const(in->src[0]), "ssbobase");
          } else {
             base = LLVMConstInt(t->i64, 0, false);
          }
@@ -2202,31 +2333,39 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                                         t->i64, "");
       LLVMValueRef addr = LLVMBuildAdd(t->b, base, off, "");
       unsigned     esz  = in->def.bit_size / 8u;
+      if (vp_aligned_ssbo_vec4(in)) {
+         vp_load_buffer_vectors(t, in, base, addr);
+         break;
+      }
+      /* A static UBO binding and word offset identify one constant address
+       * across the warp. The descriptor and the word it addresses are separate
+       * constant reads. SSBO data uses the ordinary memory path, even if read-only. */
+      bool uniform_word = in->intrinsic == nir_intrinsic_load_ubo &&
+                          nir_src_is_const(in->src[1]) &&
+                          (nir_src_is_const(in->src[0]) ||
+                           (esz == 4 && !(nir_src_as_uint(in->src[1]) & 3) &&
+                            !(nir_intrinsic_access(in) & ACCESS_VOLATILE) &&
+                            vp_static_descriptor(in->src[0].ssa)));
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             LLVMConstInt(t->i64, c * esz, false), "");
          LLVMValueRef p = LLVMBuildIntToPtr(t->b, a, t->ptr, "");
-         /* A fixed word in a raw UBO upload has the same immutable address
-          * for every invocation. Keep this memory-space fact through LLVM. */
-         if (in->intrinsic == nir_intrinsic_load_ubo &&
-             nir_src_is_const(in->src[0]) && nir_src_is_const(in->src[1]))
+         if (uniform_word)
             p = LLVMBuildAddrSpaceCast(t->b, p, LLVMPointerTypeInContext(t->ctx, 4), "constant_ptr");
          LLVMValueRef value = vp_load_mem(t, in->def.bit_size, p, "buf");
-         /* Raw slots address private uploads, not descriptor-backed resources
-          * that may alias shader writes. Their contents stay fixed at launch. */
-         if (nir_src_is_const(in->src[0]) &&
-             (in->intrinsic == nir_intrinsic_load_ubo ||
-              ((nir_intrinsic_access(in) & ACCESS_NON_WRITEABLE) &&
-               !(nir_intrinsic_access(in) & ACCESS_VOLATILE)))) {
+         /* Fixed uniform words and immutable raw uploads are invariant for
+          * this dispatch. Do not infer invariance for descriptor-backed SSBOs. */
+         bool immutable_slot = nir_src_is_const(in->src[0]) &&
+                               (in->intrinsic == nir_intrinsic_load_ubo ||
+                                ((nir_intrinsic_access(in) & ACCESS_NON_WRITEABLE) &&
+                                 !(nir_intrinsic_access(in) & ACCESS_VOLATILE)));
+         if (uniform_word || immutable_slot) {
             LLVMSetMetadata(value, LLVMGetMDKindIDInContext(t->ctx, "invariant.load", 14),
                LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, NULL, 0)));
          }
          /* A fixed offset in an immutable launch buffer is shared by the warp.
           * Preserve that fact for the RISC-V SIMT divergence pass. */
-         if (nir_src_is_const(in->src[0]) && nir_src_is_const(in->src[1]) &&
-             (in->intrinsic == nir_intrinsic_load_ubo ||
-              ((nir_intrinsic_access(in) & ACCESS_NON_WRITEABLE) &&
-               !(nir_intrinsic_access(in) & ACCESS_VOLATILE))))
+         if (uniform_word || (immutable_slot && nir_src_is_const(in->src[1])))
             value = emit_uniform(t, value);
          ssa_set(t, in->def.index, c, value);
       }
@@ -2257,7 +2396,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             LLVMValueRef idx = LLVMBuildAdd(t->b, intr_src(t, in, 1),
                LLVMConstInt(t->i32, VP_ARG_SSBO_BASE, false), "ssboslot");
             LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-            base = LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase");
+            base = vp_load_parameter(t, gep, nir_src_is_const(in->src[1]), "ssbobase");
          } else {
             base = LLVMConstInt(t->i64, 0, false);
          }
@@ -2381,14 +2520,22 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       break;
    }
    /* Push constants: lavapipe usually lowers these to load_ubo(0, off), but
-    * a load_push_constant survives on some paths. Read table[0] (the push-
-    * constant constant-buffer base) + off directly, mirroring load_ubo(0). */
+    * a load_push_constant survives on some paths. Use the same slot-zero
+    * address for both forms. */
+#ifdef VP_HACKRTCORE
+   case nir_intrinsic_load_uniform:
+#endif
    case nir_intrinsic_load_push_constant: {
       LLVMValueRef base;
-      if (t->arg) {
+      if (in->intrinsic == nir_intrinsic_load_uniform) {
+         /* The trace command precedes the application's push constants. */
+         assert(t->arg && t->uniform_slots);
+         LLVMValueRef at = LLVMConstInt(t->i32, VP_ARG_PUSH_SLOT, false);
+         LLVMValueRef ptr = LLVMBuildGEP2(t->b, t->i64, t->arg, &at, 1, "");
+         base = LLVMBuildPtrToInt(t->b, ptr, t->i64, "trace_base");
+      } else if (t->arg) {
          LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-         LLVMValueRef gep  = LLVMBuildGEP2(t->b, t->i64, t->arg, &zero, 1, "");
-         base = LLVMBuildLoad2(t->b, t->i64, gep, "pushbase");
+         base = vp_cbuf_base(t, zero, true);
       } else {
          base = LLVMConstInt(t->i64, 0, false);
       }
@@ -2409,6 +2556,26 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          if (nir_src_is_const(in->src[0]))
             value = emit_uniform(t, value);
          ssa_set(t, in->def.index, c, value);
+      }
+      break;
+   }
+   case nir_intrinsic_load_constant: {
+      if (!t->constant_data) {
+         mesa_loge("vortexpipe: missing program constants");
+         t->ok = false;
+         break;
+      }
+      LLVMValueRef off = vp_to_iptr(t, intr_src(t, in, 0));
+      unsigned esz = in->def.bit_size / 8u;
+      for (unsigned c = 0; c < in->def.num_components; ++c) {
+         LLVMValueRef delta = LLVMBuildAdd(t->b, off,
+            vp_iptr_const(t, nir_intrinsic_base(in) + c * esz), "");
+         LLVMValueRef p = LLVMBuildGEP2(t->b, t->i8, t->constant_data, &delta, 1, "");
+         LLVMValueRef word = LLVMBuildLoad2(t->b, mem_ty(t, in->def.bit_size), p, "program_word");
+         LLVMSetAlignment(word, MIN2(esz, nir_intrinsic_align(in)));
+         if (in->def.bit_size < 32)
+            word = LLVMBuildZExt(t->b, word, ity(t, in->def.bit_size), "");
+         ssa_set(t, in->def.index, c, word);
       }
       break;
    }
@@ -2532,6 +2699,18 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       ssa_set(t, in->def.index, 0, emit_ballot(t, pred));
       break;
    }
+   case nir_intrinsic_load_sm_id_nv:
+      ssa_set(t, in->def.index, 0, emit_csr_read(t, VX_CSR_CORE_ID, "sm_id"));
+      break;
+   case nir_intrinsic_load_warp_id_nv:
+      ssa_set(t, in->def.index, 0, emit_csr_read(t, VX_CSR_WARP_ID, "warp_id"));
+      break;
+   case nir_intrinsic_load_sm_count_nv:
+      ssa_set(t, in->def.index, 0, emit_csr_read(t, VX_CSR_NUM_CORES, "sm_count"));
+      break;
+   case nir_intrinsic_load_warps_per_sm_nv:
+      ssa_set(t, in->def.index, 0, emit_csr_read(t, VX_CSR_NUM_WARPS, "warps_per_sm"));
+      break;
    case nir_intrinsic_load_subgroup_id:
       ssa_set(t, in->def.index, 0,
               emit_csr_read(t, VX_CSR_CTA_RANK, "subgroup_id"));
@@ -2808,6 +2987,23 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_vortex_rt_wait: {
       LLVMValueRef h = ssa_get(t, in->src[0].ssa->index, 0);
       ssa_set(t, in->def.index, 0, emit_rt_control(t, 1, h, NULL));
+      break;
+   }
+   case nir_intrinsic_vortex_rt_query_inputs: {
+      /* Late packet formation. Tied register constraints preserve the
+       * dynamic use site without emitting a copy or a hardware fence. */
+      for (unsigned c = 0; c < 4; ++c) {
+         LLVMValueRef v = ssa_get(t, in->src[c != 0].ssa->index, c ? c - 1 : 0);
+         if (!LLVMIsConstant(v)) {
+            LLVMTypeRef ty = c ? t->f32 : t->i32;
+            LLVMTypeRef fnty = LLVMFunctionType(ty, &ty, 1, false);
+            LLVMValueRef ia = LLVMGetInlineAsm(fnty, "", 0, c ? "=f,0" : "=r,0", 4,
+                                               true, false, LLVMInlineAsmDialectATT, false);
+            LLVMValueRef arg = LLVMBuildBitCast(t->b, v, ty, "");
+            v = LLVMBuildCall2(t->b, fnty, ia, &arg, 1, "query_input");
+         }
+         ssa_set(t, in->def.index, c, v);
+      }
       break;
    }
    case nir_intrinsic_vortex_rt_event_wait: {
@@ -4781,6 +4977,40 @@ emit_phi(struct vp_tr *t, nir_phi_instr *phi)
       ssa_set(t, phi->def.index, c, LLVMBuildPhi(t->b, ty, "phi"));
 }
 
+static bool vp_texture_handle_set(nir_def *def, unsigned *set, unsigned depth);
+
+/* A static image reference has an immediate binding. A dynamically
+ * indexed reference fetches one handle from the compact constant table.
+ * A combined image/sampler uses the same word for both headers. */
+static LLVMValueRef
+vp_sampled_handle(struct vp_tr *t, nir_def *def)
+{
+   LLVMValueRef ptr = ssa_get(t, def->index, 0);
+   LLVMValueRef address = LLVMBuildIntCast2(t->b, ptr, t->iptr, false, "tex.address");
+   if (vp_static_descriptor(def))
+      return address;
+   unsigned set;
+   if (!vp_texture_handle_set(def, &set, 0) || !set || set >= VP_MAX_CBUFS) {
+      mesa_loge("vortexpipe: unresolved sampled descriptor set");
+      t->ok = false;
+      return LLVMGetUndef(t->iptr);
+   }
+   LLVMValueRef base = vp_cbuf_base(t, LLVMConstInt(t->i32, set, false), true);
+   base = LLVMBuildIntCast2(t->b, base, t->iptr, false, "");
+   LLVMValueRef offset = LLVMBuildSub(t->b, address, base, "");
+   LLVMValueRef index = LLVMBuildUDiv(t->b, offset, LLVMConstInt(t->iptr, sizeof(struct lp_descriptor), false), "");
+   LLVMValueRef slot = LLVMBuildNot(t->b, index, "");
+   LLVMValueRef loc = LLVMBuildAdd(t->b, base,
+      LLVMBuildMul(t->b, slot, LLVMConstInt(t->iptr, sizeof(uint32_t), false), ""), "");
+   LLVMTypeRef ft = LLVMFunctionType(t->i32, &t->iptr, 1, false);
+   const char *assembly = ".insn r 91, 4, 1, $0, $1, x0";
+   const char *constraints = "=r,r,~{memory}";
+   LLVMValueRef op = LLVMGetInlineAsm(ft, assembly, strlen(assembly),
+      constraints, strlen(constraints), true, false, LLVMInlineAsmDialectATT, false);
+   LLVMValueRef handle = LLVMBuildCall2(t->b, ft, op, &loc, 1, "tex.handle");
+   return LLVMBuildIntCast2(t->b, handle, t->iptr, false, "");
+}
+
 static void
 emit_bindless_tex(struct vp_tr *t, nir_tex_instr *tex)
 {
@@ -4791,28 +5021,54 @@ emit_bindless_tex(struct vp_tr *t, nir_tex_instr *tex)
       t->ok = false;
       return;
    }
-   LLVMValueRef texture = NULL, sampler = NULL, u = NULL, v = NULL, lod = NULL;
+   nir_def *image = NULL, *state = NULL;
+   bool level_zero = false;
+   LLVMValueRef u = NULL, v = NULL, lod = NULL;
    for (unsigned i = 0; i < tex->num_srcs; ++i) {
       nir_tex_src *src = &tex->src[i];
       LLVMValueRef value = ssa_get(t, src->src.ssa->index, 0);
       switch (src->src_type) {
-      case nir_tex_src_texture_handle: texture = LLVMBuildIntCast2(t->b, value, t->iptr, false, "tex.address"); break;
-      case nir_tex_src_sampler_handle: sampler = LLVMBuildIntCast2(t->b, value, t->iptr, false, "sampler.address"); break;
+      case nir_tex_src_texture_handle: image = src->src.ssa; break;
+      case nir_tex_src_sampler_handle: state = src->src.ssa; break;
       case nir_tex_src_coord:
          u = as_float(t, value, 32);
          v = as_float(t, ssa_get(t, src->src.ssa->index, 1), 32);
          break;
-      case nir_tex_src_lod: lod = as_float(t, value, 32); break;
+      case nir_tex_src_lod:
+         lod = as_float(t, value, 32);
+         level_zero = nir_src_is_const(src->src) && nir_src_as_float(src->src) == 0.0f;
+         break;
       default:
          mesa_loge("vortexpipe: unsupported bindless texture source %u", src->src_type);
          t->ok = false;
          return;
       }
    }
-   if (!texture || !sampler || !u || !v || !lod) {
+   if (!image || !state || !u || !v || !lod) {
       t->ok = false;
       return;
    }
+   LLVMValueRef texture = vp_sampled_handle(t, image);
+   if (image == state && level_zero) {
+      /* A combined LZ sample issues directly into a vector of scalar
+       * registers. Independent instructions can execute before first use. */
+      LLVMTypeRef words[] = {t->f32, t->f32, t->f32, t->f32};
+      LLVMTypeRef result = LLVMStructTypeInContext(t->ctx, words, 4, false);
+      LLVMTypeRef params[] = {t->iptr, t->f32, t->f32};
+      LLVMTypeRef ft = LLVMFunctionType(result, params, 3, false);
+      const char *assembly = "vx_tex_lz $0, $1, $2, $3, $4, $5, $6";
+      const char *constraints = "=f,=f,=f,=f,r,f,f,~{memory}";
+      LLVMValueRef op = LLVMGetInlineAsm(ft, assembly, strlen(assembly),
+         constraints, strlen(constraints), false, false, LLVMInlineAsmDialectATT, false);
+      LLVMValueRef args[] = {texture, u, v};
+      LLVMValueRef rgba = LLVMBuildCall2(t->b, ft, op, args, 3, "tex.rgba");
+      for (unsigned c = 0; c < tex->def.num_components; ++c) {
+         LLVMValueRef val = LLVMBuildExtractValue(t->b, rgba, c, "tex.channel");
+         ssa_set(t, tex->def.index, c, LLVMBuildBitCast(t->b, val, t->i32, ""));
+      }
+      return;
+   }
+   LLVMValueRef sampler = image == state ? texture : vp_sampled_handle(t, state);
    sampler = LLVMBuildAdd(t->b, sampler,
       LLVMConstInt(t->iptr, offsetof(struct vp_sampled_descriptor, sampler), false), "");
    LLVMTypeRef types[] = {t->iptr, t->iptr, t->f32, t->f32, t->f32};
@@ -4886,7 +5142,7 @@ emit_instr(struct vp_tr *t, nir_instr *instr)
 /* Dense subgroup-uniform target selection uses a code-address table. The
  * loaded address is the branch operand; normal memory dependencies apply. */
 static void
-lower_uniform_dispatch_tables(struct vp_tr *t, LLVMValueRef fn)
+lower_uniform_dispatch_tables(struct vp_tr *t, LLVMValueRef fn, bool trace_pipeline)
 {
    for (LLVMBasicBlockRef head = LLVMGetFirstBasicBlock(fn); head;
         head = LLVMGetNextBasicBlock(head)) {
@@ -4960,7 +5216,11 @@ lower_uniform_dispatch_tables(struct vp_tr *t, LLVMValueRef fn)
       for (unsigned i = 0; i < count; ++i)
          addresses[cases[i].index - low] = LLVMBlockAddress(fn, cases[i].target);
       LLVMTypeRef array_type = LLVMArrayType(t->ptr, entries);
-      LLVMValueRef table = LLVMAddGlobal(t->mod, array_type, "uniform_targets");
+      /* The RT dispatcher targets independently placed shader bodies and
+       * continuations. Preserve their actual linked block addresses for the
+       * fetch image. Ordinary switch tables remain local to the kernel. */
+      const char *symbol = trace_pipeline ? "__vx_rt_targets" : "uniform_targets";
+      LLVMValueRef table = LLVMAddGlobal(t->mod, array_type, symbol);
       LLVMSetLinkage(table, LLVMInternalLinkage);
       LLVMSetGlobalConstant(table, true);
       LLVMSetInitializer(table, LLVMConstArray(t->ptr, addresses, entries));
@@ -6506,6 +6766,11 @@ vp_nir_to_llvm(const struct vp_compiler_target *gpu, struct nir_shader *nir, cha
 
 #endif
    struct vp_tr t = { .gpu = gpu, .shader_info = &nir->info };
+#ifdef VP_HACKRTCORE
+   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->num_uniforms &&
+       vp_scan_trace_cmd_slots(nir))
+      t.uniform_slots = ALIGN(nir->num_uniforms, 16) / sizeof(uint64_t);
+#endif
    t.preserve_fp32_denorms = nir_is_denorm_preserve(
       nir->info.float_controls_execution_mode, 32);
    t.ok    = true;
@@ -6537,6 +6802,15 @@ vp_nir_to_llvm(const struct vp_compiler_target *gpu, struct nir_shader *nir, cha
    t.f32 = LLVMFloatTypeInContext(t.ctx);
    t.f64 = LLVMDoubleTypeInContext(t.ctx);
    t.ptr = LLVMPointerTypeInContext(t.ctx, 0);
+   if (nir->constant_data_size) {
+      LLVMValueRef data = LLVMConstStringInContext(t.ctx, nir->constant_data,
+                                                    nir->constant_data_size, true);
+      t.constant_data = LLVMAddGlobal(t.mod, LLVMTypeOf(data), "program_constants");
+      LLVMSetLinkage(t.constant_data, LLVMInternalLinkage);
+      LLVMSetInitializer(t.constant_data, data);
+      LLVMSetGlobalConstant(t.constant_data, true);
+      LLVMSetAlignment(t.constant_data, 16);
+   }
 
    /* The function the NIR body is walked into. Compute and vertex
     * shaders ARE kernel_main; a fragment shader is fs_main(in,out) --
@@ -6575,10 +6849,10 @@ vp_nir_to_llvm(const struct vp_compiler_target *gpu, struct nir_shader *nir, cha
    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(t.ctx, fn, "entry");
    LLVMPositionBuilderAtEnd(t.b, entry);
    t.entry = entry;
+   bool has_pipeline_trace = false;
 #ifdef VP_HACKRTCORE
    /* Direct traces wait for traversal before a shader can issue another.
     * One private spill range suffices for every direct trace in this kernel. */
-   bool has_pipeline_trace = false;
    bool has_prepared_trace = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -6802,6 +7076,8 @@ allocated_trace_spill:
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_vortex_rt_query_inputs)
+                  vp_specialize_query_flags(ssa_get(&t, in->def.index, 0));
                if (in->intrinsic == nir_intrinsic_vortex_rt_wtrace_prepared &&
                    vp_rt_flags_have_mask(t.mod, ssa_get(&t, in->src[1].ssa->index, 0),
                                          VX_RT_FLAG_TRACE_PIPELINE))
@@ -6810,7 +7086,7 @@ allocated_trace_spill:
          }
       }
 #endif
-      if (t.ok) lower_uniform_dispatch_tables(&t, fn);
+      if (t.ok) lower_uniform_dispatch_tables(&t, fn, has_pipeline_trace);
 
       free(t.val);
       t.val = NULL;
@@ -6849,6 +7125,24 @@ allocated_trace_spill:
 
    char *err = NULL;
 #ifdef VP_HACKRTCORE
+   if (t.ok && has_prepared_trace && !has_pipeline_trace &&
+       nir->info.stage == MESA_SHADER_COMPUTE) {
+      /* The native compiler may open a fieldless RT session before any
+       * lane can exit. Its discarded read has no shader destination. */
+      const char *interval = getenv("HACKRTCORE_RTU_DISCARD_CYCLES_PER_RAY");
+      if (!interval) {
+         mesa_loge("vortexpipe: missing query entry policy");
+         t.ok = false;
+      } else if (strcmp(interval, "0")) {
+         LLVMPositionBuilderBefore(t.b, LLVMGetFirstInstruction(t.entry));
+         LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(t.ctx), NULL, 0, false);
+         char code[] = ".insn r 43, 7, 16, x0, x0, x0";
+         char constraints[] = "~{memory}";
+         LLVMValueRef submit = LLVMGetInlineAsm(type, code, strlen(code),
+            constraints, strlen(constraints), true, false, LLVMInlineAsmDialectATT, false);
+         LLVMBuildCall2(t.b, type, submit, NULL, 0, "");
+      }
+   }
    if (t.ok && has_pipeline_trace) {
       const char *attr = "vortex-rt-pipeline";
       LLVMAddAttributeAtIndex(kfn, LLVMAttributeFunctionIndex,
@@ -6987,7 +7281,8 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
             if (instr->type == nir_instr_type_tex) {
                nir_tex_instr *tex = nir_instr_as_tex(instr);
                for (unsigned j = 0; j < tex->num_srcs; j++) {
-                  if (tex->src[j].src_type != nir_tex_src_texture_handle)
+                  if (tex->src[j].src_type != nir_tex_src_texture_handle &&
+                      tex->src[j].src_type != nir_tex_src_sampler_handle)
                      continue;
                   unsigned set;
                   if (!vp_texture_handle_set(tex->src[j].src.ssa, &set, 0))
@@ -7194,6 +7489,12 @@ vp_scan_trace_cmd_slots(struct nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+#ifdef VP_HACKRTCORE
+            /* In Vulkan the launch command is the compute pipeline's
+             * dedicated uniform block. Application buffers use descriptors. */
+            if (in->intrinsic == nir_intrinsic_load_uniform)
+               return 1u;
+#else
             if ((in->intrinsic == nir_intrinsic_load_ssbo ||
                  in->intrinsic == nir_intrinsic_store_ssbo) &&
                 nir_src_is_const(in->src[in->intrinsic == nir_intrinsic_store_ssbo ? 1 : 0])) {
@@ -7202,6 +7503,7 @@ vp_scan_trace_cmd_slots(struct nir_shader *nir)
                if (slot < 32)
                   slots |= (1u << slot);
             }
+#endif
          }
       }
    }

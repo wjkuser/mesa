@@ -34,7 +34,7 @@ if vp_vortex_home == ''
         'install prefix)')
 endif
 
-# The Vortex out-of-tree build dir (libvortex2.a + generated config headers).
+# The Vortex out-of-tree build dir (libvortex-shader.a + generated config headers).
 # Defaults to <vortex-home>/build to match the front-end Makefile's own
 # default; set -Dvortex-build for a CI tree built under build32/build64/etc.
 vp_vortex_build = get_option('vortex-build')
@@ -49,7 +49,7 @@ endif
 # make builds the .vxbin out-of-tree into the custom_target's @OUTDIR@;
 # xxd.py then embeds it as a C byte array (-b: binary, no trailing nul).
 # One embedded front-end image per device XLEN: the blob is machine code
-# linked against the XLEN-matched libvortex2.a, and the driver picks the
+# linked against the XLEN-matched libvortex-shader.a, and the driver picks the
 # image matching the device at load time (vp_gfx_frontend_vxbin).
 gfx_frontend_vxbin_h = []
 if get_option('vortex-graphics')
@@ -66,10 +66,10 @@ foreach vp_xlen : [['32', vp_vortex_build], ['64', vp_vortex_build64]]
       'OUTDIR=' + meson.current_build_dir(),
       'XLEN=' + vp_xlen[0],
       'VORTEX_HOME=' + vp_vortex_home,
-      # VORTEX_BUILD is the Vortex out-of-tree build dir holding libvortex2.a
+      # VORTEX_BUILD is the Vortex out-of-tree build dir holding libvortex-shader.a
       # (sw/kernel/) and the generated config headers (sw/, hw/) the front-end
       # kernel links/includes — one per XLEN, so each image links the matching
-      # libvortex2.a.
+      # libvortex-shader.a.
       'VORTEX_BUILD=' + vp_xlen[1],
       'VORTEX_TOOLDIR=' + get_option('vortex-tooldir'),
       'all',
@@ -135,7 +135,7 @@ endif
 # VP_VORTEX_HOME/VP_TOOLDIR are the compile-time fallbacks vp_compile.c uses
 # when the VORTEX_HOME/VORTEX_TOOLDIR env vars are unset (it reads VP_VORTEX_HOME,
 # not a path/install macro). Bake the source tree so the .vxbin compiler locates
-# sw/kernel scripts + libvortex2.a without relying on the run-time environment.
+# sw/kernel scripts + libvortex-shader.a without relying on the run-time environment.
 vp_def_args = [
   '-DVP_VORTEX_HOME="' + vp_vortex_home + '"',
   '-DVP_TOOLDIR="'     + get_option('vortex-tooldir') + '"',

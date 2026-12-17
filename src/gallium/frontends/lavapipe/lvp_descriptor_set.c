@@ -441,6 +441,19 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_FreeDescriptorSets(
    return VK_SUCCESS;
 }
 
+/* Track which descriptor slots contain an lp_jit_texture. The table of
+ * functions describes the format and can support both access classes.
+ */
+static void
+set_texture_slots(struct lp_descriptor *desc, uint32_t count, VkDescriptorType type)
+{
+   bool sampled = type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                  type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                  type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+   for (uint32_t i = 0; i < count; ++i)
+      desc[i].sampled_image = sampled;
+}
+
 VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
     VkDevice                                    _device,
     uint32_t                                    descriptorWriteCount,
@@ -466,6 +479,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
 
       struct lp_descriptor *desc = set->map;
       desc += bind_layout->descriptor_index + (write->dstArrayElement * bind_layout->stride);
+      set_texture_slots(desc, write->descriptorCount * bind_layout->stride, write->descriptorType);
 
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -781,6 +795,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
          unsigned idx = j + entry->array_element;
 
          idx *= bind_layout->stride;
+         set_texture_slots(desc + idx, bind_layout->stride, entry->type);
          switch (entry->type) {
          case VK_DESCRIPTOR_TYPE_SAMPLER: {
             VkDescriptorImageInfo *info = (VkDescriptorImageInfo *)pSrc;
@@ -984,6 +999,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
    LVP_FROM_HANDLE(lvp_device, device, _device);
 
    struct lp_descriptor *desc = pDescriptor;
+   set_texture_slots(desc, size / sizeof(*desc), pCreateInfo->type);
 
    struct pipe_sampler_state sampler = {
       .seamless_cube_map = 1,

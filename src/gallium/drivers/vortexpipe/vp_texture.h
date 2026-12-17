@@ -7,9 +7,10 @@
 #include "pipe/p_defines.h"
 #include <stdbool.h>
 #include <string.h>
+#include <stdlib.h>
 
 static bool
-vp_texture_wrap_mode(unsigned mode, uint32_t *out)
+vp_texture_wrap_mode(unsigned mode, uint8_t *out)
 {
    switch (mode) {
    case PIPE_TEX_WRAP_REPEAT: *out = VP_TEXTURE_REPEAT; return true;
@@ -49,8 +50,11 @@ vp_sampled_descriptor_init(struct vp_sampled_descriptor *dst,
    dst->texture.last_level = src->texture.last_level;
    dst->texture.swizzle = texture->swizzle_r | (texture->swizzle_g << 3) |
                          (texture->swizzle_b << 6) | (texture->swizzle_a << 9);
-   memcpy(dst->texture.row_stride, src->texture.row_stride, sizeof(dst->texture.row_stride));
-   memcpy(dst->texture.mip_offset, src->texture.mip_offsets, sizeof(dst->texture.mip_offset));
+   dst->texture.pitched = texture->needs_pitch;
+   if (dst->texture.pitched) {
+      memcpy(dst->pitches.row_stride, src->texture.row_stride, sizeof(dst->pitches.row_stride));
+      memcpy(dst->pitches.mip_offset, src->texture.mip_offsets, sizeof(dst->pitches.mip_offset));
+   }
    if (!vp_texture_wrap_mode(sampler->wrap_s, &dst->sampler.wrap_s) ||
        !vp_texture_wrap_mode(sampler->wrap_t, &dst->sampler.wrap_t))
       return false;
@@ -95,5 +99,39 @@ vp_sampled_texture_bytes(const struct lp_descriptor *src, uint32_t *out)
    }
    *out = (uint32_t)bytes;
    return bytes != 0;
+}
+
+/* Only the 2D mip levels in this view have valid host row strides. The
+ * device addresses are relative to the level-zero layout of the image. */
+static uint8_t *
+vp_pack_sampled_image(const struct vp_texture_descriptor *image,
+                      const struct lp_jit_texture *src, uint32_t *bytes)
+{
+   const unsigned bpp = image->format == VP_TEXTURE_RGBA32_FLOAT ? 16 : 4;
+   struct vp_texture_level end = vp_texture_level_layout(image, image->last_level, bpp);
+   if (end.offset + end.size > UINT32_MAX)
+      return NULL;
+   *bytes = (uint32_t)(end.offset + end.size);
+   uint8_t *packed = calloc(1, *bytes);
+   if (!packed)
+      return NULL;
+
+   for (unsigned l = image->first_level; l <= image->last_level; ++l) {
+      struct vp_texture_level tile = vp_texture_level_layout(image, l, bpp);
+      uint32_t width = image->width >> l, height = image->height >> l;
+      uint64_t row = (uint64_t)(width ? width : 1) * bpp;
+      if (row > src->row_stride[l]) {
+         free(packed);
+         return NULL;
+      }
+      const uint8_t *line = (const uint8_t *)src->base + src->mip_offsets[l];
+      for (uint32_t y = 0; y < (height ? height : 1); ++y) {
+         for (uint32_t x = 0; x < row; x += 16)
+            memcpy(packed + vp_texture_byte_offset(&tile, x, y),
+                   line + x, row - x < 16 ? row - x : 16);
+         line += src->row_stride[l];
+      }
+   }
+   return packed;
 }
 #endif

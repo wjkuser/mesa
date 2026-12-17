@@ -5143,6 +5143,11 @@ typedef struct nir_lower_shader_calls_options {
     */
    bool localized_loads;
 
+   /* Reconstruct pure ray inputs controlled by a merged predicate
+    * at the raygen continuation after a looped trace.
+    */
+   bool remat_merged_ray_inputs;
+
    /* If this function pointer is not NULL, lower_shader_calls will run
     * nir_opt_load_store_vectorize for stack load/store operations. Otherwise
     * the optimizaion is not run.

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "vp_nir_to_llvm.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -8,6 +9,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/KnownBits.h"
@@ -22,6 +24,43 @@ vp_rt_flags_have_mask(LLVMModuleRef module, LLVMValueRef flags, uint32_t mask)
 {
    KnownBits known = computeKnownBits(unwrap(flags), unwrap(module)->getDataLayout());
    return (known.One.getZExtValue() & mask) == mask;
+}
+
+/* Keep statically known flag values visible through the control-input
+ * capture. Only dynamic fields need instructions at initialization. */
+extern "C" void
+vp_specialize_query_flags(LLVMValueRef capture)
+{
+   auto *call = dyn_cast<CallInst>(unwrap(capture));
+   if (!call || !call->isInlineAsm())
+      return;
+   /* Applications build flags through sequences of conditional ORs.
+    * Traverse the selection DAG once, including chains deeper than
+    * value tracking's recursion limit. */
+   const auto &dl = call->getModule()->getDataLayout();
+   SmallVector<Value *, 8> work{call->getArgOperand(0)};
+   SmallPtrSet<Value *, 16> seen;
+   uint32_t mask = 0;
+   while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+         continue;
+      if (auto *sel = dyn_cast<SelectInst>(v)) {
+         work.push_back(sel->getTrueValue());
+         work.push_back(sel->getFalseValue());
+      } else if (auto *op = dyn_cast<BinaryOperator>(v);
+                 op && op->getOpcode() == Instruction::Or) {
+         work.push_back(op->getOperand(0));
+         work.push_back(op->getOperand(1));
+      } else {
+         mask |= computeKnownBits(v, dl).getMaxValue().getZExtValue();
+         if (mask == UINT32_MAX)
+            return;
+      }
+   }
+   IRBuilder<> b(call->getNextNode());
+   Value *masked = b.CreateAnd(call, mask);
+   call->replaceUsesWithIf(masked, [masked](Use &use) { return use.getUser() != masked; });
 }
 
 /* nir_lower_shader_calls selects the resume body on loop entry and the

@@ -734,6 +734,21 @@ nir_swizzle(nir_builder *build, nir_def *src, const unsigned *swiz,
    return nir_mov_alu(build, alu_src, num_components);
 }
 
+/* Matrix-vector products and scalarized dots use the same accumulator.
+ * Keep the frontend order for precise operations and other bit sizes.
+ */
+static inline unsigned
+nir_dot_channel(const nir_builder *b, unsigned bit_size, unsigned count,
+                unsigned step, bool reverse)
+{
+   if (b->shader->options->dot_yx_fma32 && !b->exact && bit_size == 32 &&
+       count >= 2 && count <= 4 &&
+       !nir_is_float_control_signed_zero_inf_nan_preserve(b->fp_fast_math, 32))
+      return step < 2 ? 1 - step : step;
+
+   return reverse ? count - 1 - step : step;
+}
+
 /* Selects the right fdot given the number of components in each source. */
 static inline nir_def *
 nir_fdot(nir_builder *build, nir_def *src0, nir_def *src1)

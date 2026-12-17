@@ -23,6 +23,7 @@ struct LLVMOpaqueModule;
 struct LLVMOpaqueValue;
 bool vp_rt_flags_have_mask(struct LLVMOpaqueModule *module, struct LLVMOpaqueValue *flags,
                            uint32_t mask);
+void vp_specialize_query_flags(struct LLVMOpaqueValue *capture);
 void vp_lower_rt_resume_loops(struct LLVMOpaqueModule *module);
 
 /* Vertex-shader output layout. vortexpipe's VS kernel
@@ -73,7 +74,8 @@ void vp_free_ir(char *ir);
 /* Kernel argument-block ABI (kernel_main(ptr arg) reads arg[i] as an i64
  * device address). Shared contract between vp_nir_to_llvm (emits arg[i]
  * reads) and vp_launch (fills argblk[i]):
- *   arg[0]                       -- push constants
+ *   arg[0]                       -- reserved for constant-buffer index zero
+ *   arg + VP_ARG_PUSH_SLOT       -- inline compute push constants
  *   arg[1]                       -- set-0 descriptor blob (constant-buffer 1)
  *   arg[2..VP_MAX_CBUFS-1]        -- additional descriptor-set buffers
  *   arg[VP_ARG_GRID_BASE_XY]      -- compute dispatch base: base_group_x in the
@@ -106,8 +108,11 @@ void vp_free_ir(char *ir);
  * than the arg block. 0 for a VS that binds no constant buffers. */
 #define VP_ARG_VS_DESC   (VP_ARG_SSBO_BASE + VP_MAX_SSBO)
 #define VP_ARG_SCRATCH   (VP_ARG_VS_DESC + 1)
+/* Low word is bytes per lane, high word is unused lane IDs per SM. */
 #define VP_ARG_SCRATCH_STRIDE (VP_ARG_SCRATCH + 1)
 #define VP_ARG_SLOTS     (VP_ARG_SCRATCH_STRIDE + 1)
+/* Keep the compute push region naturally aligned for vector loads. */
+#define VP_ARG_PUSH_SLOT ((VP_ARG_SLOTS + 1) & ~1u)
 
 /* Vertex-attribute table (VS arg slot 1): one entry per VS input
  * driver_location, holding { device base, stride, divisor, - }. The attribute
@@ -169,9 +174,7 @@ struct vp_desc {
 };
 #define VP_MAX_DESCS 16
 
-/* The constant-buffer index of descriptor set 0's blob, per the +1 offset
- * described above. The compute argument block carries this one blob and no
- * other, so it is also the only set a dispatch can reach. */
+/* Lavapipe binds set N at constant-buffer index N+1. */
 #define VP_CBUF_SET0 1
 
 /* Scan a NIR shader of any stage for the descriptors it accesses (load_ssbo /

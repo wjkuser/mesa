@@ -96,15 +96,16 @@ matrix_multiply(struct vtn_builder *b,
 
    for (unsigned i = 0; i < src1_columns; i++) {
       /* dest[i] = sum(src0[j] * src1[i][j] for all j) */
-      dest->elems[i]->def =
-         nir_fmul(&b->nb, src0->elems[src0_columns - 1]->def,
-                  nir_channel(&b->nb, src1->elems[i]->def, src0_columns - 1));
-      for (int j = src0_columns - 2; j >= 0; j--) {
-         dest->elems[i]->def =
-            nir_ffma(&b->nb, src0->elems[j]->def,
-                             nir_channel(&b->nb, src1->elems[i]->def, j),
-                             dest->elems[i]->def);
+      unsigned bits = src1->elems[i]->def->bit_size;
+      nir_def *sum = NULL;
+      for (unsigned step = 0; step < src0_columns; step++) {
+         unsigned j = nir_dot_channel(&b->nb, bits, src0_columns, step, true);
+         nir_def *left = src0->elems[j]->def;
+         nir_def *right = nir_channel(&b->nb, src1->elems[i]->def, j);
+         sum = sum ? nir_ffma(&b->nb, left, right, sum) :
+                     nir_fmul(&b->nb, left, right);
       }
+      dest->elems[i]->def = sum;
    }
 
    dest = unwrap_matrix(dest);

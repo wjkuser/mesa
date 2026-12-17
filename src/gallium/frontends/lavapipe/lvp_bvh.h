@@ -8,6 +8,7 @@
 #include "vulkan/runtime/bvh/vk_bvh.h"
 
 #define LVP_GEOMETRY_OPAQUE (1u << 31)
+#define LVP_GEOMETRY_NO_DUPLICATE_ANY_HIT (1u << 30)
 
 #define LVP_INSTANCE_FORCE_OPAQUE                 (1u << 31)
 #define LVP_INSTANCE_NO_FORCE_NOT_OPAQUE          (1u << 30)
