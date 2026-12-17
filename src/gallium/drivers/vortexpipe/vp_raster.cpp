@@ -629,14 +629,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      continue;
                   }
                   if (!asc) {
-                     asc = vp_as_begin(dev, q, vp_screen_has_rtu(screen));
+                     asc = vp_as_begin(screen, q, vp_screen_has_rtu(screen));
                      if (!asc) {
                         mesa_loge("vortexpipe: raster: no acceleration-structure context");
                         goto done;
                      }
                   }
                   const uint64_t tlas_dev = vp_as_relocate(asc, tlas_host);
-                  if (!vp_as_ok(asc)) {
+                  if (!tlas_dev) {
                      mesa_loge("vortexpipe: raster: FS acceleration-structure copy failed");
                      goto done;
                   }
@@ -1054,14 +1054,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      continue;
                   }
                   if (!asc) {
-                     asc = vp_as_begin(dev, q, vp_screen_has_rtu(screen));
+                     asc = vp_as_begin(screen, q, vp_screen_has_rtu(screen));
                      if (!asc) {
                         mesa_loge("vortexpipe: raster: no acceleration-structure context");
                         goto done;
                      }
                   }
                   const uint64_t tlas_dev = vp_as_relocate(asc, tlas_host);
-                  if (!vp_as_ok(asc)) {
+                  if (!tlas_dev) {
                      mesa_loge("vortexpipe: raster: VS acceleration-structure copy failed");
                      goto done;
                   }

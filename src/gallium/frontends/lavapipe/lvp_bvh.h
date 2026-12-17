@@ -7,6 +7,15 @@
 
 #include "vulkan/runtime/bvh/vk_bvh.h"
 
+struct lvp_accel_struct_serialization_header {
+   uint8_t driver_uuid[VK_UUID_SIZE];
+   uint8_t accel_struct_compat[VK_UUID_SIZE];
+   uint64_t serialization_size;
+   uint64_t compacted_size;
+   uint64_t instance_count;
+   uint64_t instances[];
+};
+
 #define LVP_GEOMETRY_OPAQUE (1u << 31)
 #define LVP_GEOMETRY_NO_DUPLICATE_ANY_HIT (1u << 30)
 

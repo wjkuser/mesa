@@ -20,7 +20,8 @@
 #include "vp_memory.h"
 #include "vp_texture.h"
 #include "llvmpipe/lp_texture_handle.h"
-#include "vp_private.h"        /* vp_screen_resident_addr */
+#include "vp_private.h"
+#include "../../frontends/lavapipe/lvp_bvh.h"
 #ifdef VP_HACKRTCORE
 #include "vp_scene.h"
 #include <vulkan/vulkan_core.h>
@@ -40,12 +41,6 @@
 /* The i64 arg-block layout (VP_ARG_SLOTS, VP_ARG_SSBO_BASE) is the kernel ABI
  * defined in vp_nir_to_llvm.h — shared with the NIR->LLVM arg[i] reads. */
 
-/* VP_CHECK wraps a Vortex runtime call: any vx_result_t != VX_SUCCESS is a
- * HARD ERROR — the operation we asked the runtime to perform on the device
- * failed. Log as mesa_loge so the host runtime / test harness can detect
- * the failure (vp_launch returns false on goto done; the test harness can
- * grep "MESA: error" or check stderr). DO NOT downgrade to mesa_logw: the
- * silent-fallback bug that ran tests on llvmpipe started here. */
 #define VP_CHECK(call, what)                                            \
    do {                                                                 \
       vx_result_t _r = (call);                                          \
@@ -70,27 +65,6 @@
 #define VP_JIT_IMG_ROW_STRIDE  24
 #define VP_JIT_IMG_BASE_OFFSET 40
 
-/* ---- acceleration-structure (BVH) device copy (Phase 7.6) --------- *
- *
- * lavapipe builds the BVH on the CPU; the Vortex traversal kernel
- * walks it, so it must be copied into Vortex device memory. Layout
- * constants mirror struct lvp_bvh_header / lvp_bvh_instance_node in
- * src/gallium/frontends/lavapipe/lvp_acceleration_structure.h:
- *
- *   lvp_bvh_header { vk_aabb bounds;          // 24 B
- *                    uint32 serialization_size, instance_count,
- *                           leaf_nodes_offset, padding; }
- *
- * A box node's two children are BVH-relative uint32 offsets, so they
- * survive the copy unchanged. Only an instance node's bvh_ptr is an
- * absolute pointer (TLAS -> BLAS) and is relocated to the device copy.
- * serialization_size folds in a fixed serialization header plus eight
- * bytes per instance, so the buffer size is recoverable from it. */
-#define VP_BVH_SERIALIZATION_SIZE  24   /* uint32, after vk_aabb bounds */
-#define VP_BVH_INSTANCE_COUNT      28   /* uint32 */
-#define VP_BVH_LEAF_NODES_OFFSET   32   /* uint32 */
-#define VP_BVH_INSTANCE_NODE_SIZE  120  /* sizeof(struct lvp_bvh_instance_node) */
-#define VP_ACCEL_SERIALIZATION_HDR 56   /* sizeof(lvp_accel_struct_serialization_header) */
 #define VP_BVH_MAX_BYTES           (16u << 20)
 #define VP_MAX_BVH                 64
 
@@ -106,7 +80,6 @@ struct vp_as_ctx {
    void       **stages;
    unsigned    n_stages;
    bool        has_rtu;   /* transcode AS to RTU scene instead of verbatim copy */
-   bool        ok;
 };
 
 static bool
@@ -161,7 +134,8 @@ vp_as_resident_address(struct vp_as_ctx *c, const void *source,
                        uint8_t *scene, uint32_t size)
 {
    if (!vp_as_reserve(c)) {
-      free(scene); c->ok = false; return 0;
+      free(scene);
+      return 0;
    }
    struct vp_screen *vps = vp_reg_get(c->screen);
    simple_mtx_lock(&vps->resident_lock);
@@ -214,7 +188,6 @@ fail:
    }
    simple_mtx_unlock(&vps->resident_lock);
    free(scene);
-   c->ok = false;
    return 0;
 }
 
@@ -226,62 +199,51 @@ fail:
 static uint64_t
 vp_copy_as(struct vp_as_ctx *c, const void *bvh_host)
 {
-   const uint8_t *h = bvh_host;
-   uint32_t ser = 0, inst = 0, leaf_off = 0;
-   memcpy(&ser,      h + VP_BVH_SERIALIZATION_SIZE, sizeof ser);
-   memcpy(&inst,     h + VP_BVH_INSTANCE_COUNT,     sizeof inst);
-   memcpy(&leaf_off, h + VP_BVH_LEAF_NODES_OFFSET,  sizeof leaf_off);
-
-   if (ser <= VP_ACCEL_SERIALIZATION_HDR + 8u * inst) {
+   const struct lvp_bvh_header *header = bvh_host;
+   uint32_t count = header->instance_count;
+   uint64_t metadata = sizeof(struct lvp_accel_struct_serialization_header) +
+                       (uint64_t)count * sizeof(uint64_t);
+   if (header->serialization_size <= metadata) {
       mesa_loge("vortexpipe: launch: implausible BVH header");
-      c->ok = false;
       return 0;
    }
-   uint32_t size = ser - VP_ACCEL_SERIALIZATION_HDR - 8u * inst;
-   if (size == 0 || size > VP_BVH_MAX_BYTES ||
+   uint32_t size = header->serialization_size - metadata;
+   uint32_t leaves = header->leaf_nodes_offset;
+   if (size > VP_BVH_MAX_BYTES ||
+       (count && (leaves > size || count > (size - leaves) / sizeof(struct lvp_bvh_instance_node))) ||
        c->n_stages >= VP_MAX_BVH || c->n_bufs >= VP_MAX_BVH || !vp_as_reserve(c)) {
       mesa_loge("vortexpipe: launch: BVH too large / too many BVHs");
-      c->ok = false;
       return 0;
    }
 
    /* private copy so instance-node bvh_ptr fields can be relocated */
    uint8_t *stage = malloc(size);
-   if (!stage) {
-      c->ok = false;
+   if (!stage)
       return 0;
-   }
    memcpy(stage, bvh_host, size);
    c->stages[c->n_stages++] = stage;
 
-   for (uint32_t i = 0; i < inst; i++) {
-      uint8_t  *node = stage + leaf_off + (size_t)i * VP_BVH_INSTANCE_NODE_SIZE;
-      uint64_t  blas_host = 0;
-      memcpy(&blas_host, node, sizeof blas_host);   /* lvp_bvh_instance_node.bvh_ptr */
-      if (blas_host) {
-         uint64_t blas_dev = vp_copy_as(c, (const void *)(uintptr_t)blas_host);
-         if (!c->ok)
+   if (count) {
+      struct lvp_bvh_instance_node *instances = (void *)(stage + leaves);
+      for (uint32_t i = 0; i < count; ++i) {
+         if (!instances[i].bvh_ptr)
+            continue;
+         instances[i].bvh_ptr = vp_copy_as(c, (const void *)(uintptr_t)instances[i].bvh_ptr);
+         if (!instances[i].bvh_ptr)
             return 0;
-         memcpy(node, &blas_dev, sizeof blas_dev);
       }
    }
 
-   if (!vp_as_reserve(c)) {
-      c->ok = false;
+   if (!vp_as_reserve(c))
       return 0;
-   }
    vx_buffer_h b = NULL;
    uint64_t dev_addr = 0;
-   if (vx_buffer_create(c->dev, size, 0, &b) != VX_SUCCESS) {
-      c->ok = false;
+   if (vx_buffer_create(c->dev, size, 0, &b) != VX_SUCCESS)
       return 0;
-   }
    c->bufs[c->n_bufs++] = b;
    if (vx_buffer_address(b, &dev_addr) != VX_SUCCESS ||
-       vx_enqueue_write(c->q, b, 0, stage, size, 0, NULL, NULL) != VX_SUCCESS) {
-      c->ok = false;
+       vx_enqueue_write(c->q, b, 0, stage, size, 0, NULL, NULL) != VX_SUCCESS)
       return 0;
-   }
    return dev_addr;
 }
 
@@ -722,7 +684,6 @@ vp_transcode_as(struct vp_as_ctx *c, const void *tlas_host)
                 LVP_INSTANCE_FLAGS_DEFAULT, &tl, 0);
    if (!tl.ok) {
       free(tl.tris); free(tl.prim); free(tl.geom);
-      c->ok = false;
       return 0;
    }
 
@@ -730,70 +691,57 @@ vp_transcode_as(struct vp_as_ctx *c, const void *tlas_host)
    uint8_t *scene = vp_build_bvh4_scene(&tl, &size);
    free(tl.tris); free(tl.prim); free(tl.geom);
 #endif
-   if (!scene) { c->ok = false; return 0; }
+   if (!scene)
+      return 0;
 
    return vp_as_resident_address(c, tlas_host, scene, size);
 }
 
-/* A draw reaches its descriptors through its own loops and tears them down at
- * its own point, but the relocation itself is the same work as a dispatch's.
- * The context stays opaque to the draw: every device buffer and staging blob
- * the copy allocates has to outlive vx_queue_finish, and handing out the struct
- * would make that lifetime the caller's to reconstruct rather than to observe. */
 struct vp_as_ctx *
 vp_as_begin(struct pipe_screen *screen, vx_queue_h q, bool has_rtu)
 {
    struct vp_as_ctx *c = calloc(1, sizeof *c);
-   if (!c) {
+   if (!c)
       return NULL;
-   }
+   struct vp_screen *vps = vp_reg_get(screen);
    c->screen  = screen;
-   c->dev     = ((struct vp_screen *)vp_reg_get(screen))->dev;
+   c->dev     = vps->dev;
    c->q       = q;
    c->has_rtu = has_rtu;
-   c->ok      = true;
    return c;
 }
 
 /* Device address of the acceleration structure whose host root is `tlas_host`,
  * transcoded to the RTU's scene format where the device has one and copied
- * verbatim otherwise. Returns 0 without recording a failure for a null handle,
- * which is a descriptor the shader never binds rather than an error. */
+ * verbatim otherwise. A null host handle or a failed relocation returns 0. */
 uint64_t
 vp_as_relocate(struct vp_as_ctx *c, uint64_t tlas_host)
 {
-   if (!c || !c->ok || !tlas_host) {
+   if (!tlas_host)
       return 0;
-   }
    return c->has_rtu ? vp_transcode_as(c, (const void *)(uintptr_t)tlas_host)
                      : vp_copy_as(c, (const void *)(uintptr_t)tlas_host);
 }
 
-bool
-vp_as_ok(const struct vp_as_ctx *c)
+/* Uploads borrow the staging blobs until the queue finishes. */
+static void
+vp_as_cleanup(struct vp_as_ctx *c)
 {
-   return c && c->ok;
+   for (unsigned i = 0; i < c->n_bufs; ++i)
+      vx_buffer_release(c->bufs[i]);
+   for (unsigned i = 0; i < c->n_stages; ++i)
+      free(c->stages[i]);
+   free(c->bufs);
+   free(c->stages);
 }
 
-/* Release everything the relocations allocated. Called after vx_queue_finish,
- * never before: the uploads are asynchronous and read the staging blobs. */
 void
 vp_as_end(struct vp_as_ctx *c)
 {
-   if (!c) {
-      return;
+   if (c) {
+      vp_as_cleanup(c);
+      free(c);
    }
-   for (unsigned i = 0; i < c->n_bufs; i++) {
-      if (c->bufs[i]) {
-         vx_buffer_release(c->bufs[i]);
-      }
-   }
-   for (unsigned i = 0; i < c->n_stages; i++) {
-      free(c->stages[i]);
-   }
-   free(c->bufs);
-   free(c->stages);
-   free(c);
 }
 
 bool
@@ -809,7 +757,6 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
 {
    bool ok = false;
    vx_queue_h  q    = NULL;
-   vx_module_h kmod = NULL;
    vx_kernel_h kbuf = NULL;
    vx_buffer_h dbuf = NULL;
    vx_buffer_h scratch = NULL;
@@ -824,7 +771,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h sbt_res[VP_MAX_SSBO * 4] = { 0 }; /* relocated SBT shader-record buffers */
    uint32_t    n_sbt = 0;
    uint8_t    *cmd_copy[VP_MAX_SSBO]  = { 0 };  /* mutable trace-command copies */
-   struct vp_as_ctx asc = { .ok = true };       /* acceleration-structure BVHs */
+   struct vp_as_ctx asc = { 0 };
    /* The compute launch record contains the fixed argument table followed by
     * the pushed bytes. Descriptor sets are relocated separately. Keep a
     * single host allocation alive through the last asynchronous transfer. */
@@ -970,14 +917,8 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       if (descs[i].kind == VP_DESC_AS) {
          uint64_t tlas_host = 0;
          memcpy(&tlas_host, slot, sizeof tlas_host);   /* lp_descriptor.accel_struct */
-         if (!tlas_host)
-            continue;
-         /* With the RTU, transcode the AS into the RTU scene format; the
-          * kernel's vx_rt_trace consumes that. Otherwise copy verbatim. */
-         uint64_t tlas_dev = asc.has_rtu
-            ? vp_transcode_as(&asc, (const void *)(uintptr_t)tlas_host)
-            : vp_copy_as(&asc, (const void *)(uintptr_t)tlas_host);
-         if (!asc.ok) {
+         uint64_t tlas_dev = vp_as_relocate(&asc, tlas_host);
+         if (tlas_host && !tlas_dev) {
             mesa_loge("vortexpipe: launch: acceleration-structure copy failed");
             goto done;
          }
@@ -1220,12 +1161,7 @@ done:
       if (sbt_res[i]) vx_buffer_release(sbt_res[i]);
    for (uint32_t i = 0; i < VP_MAX_SSBO; i++)
       free(cmd_copy[i]);
-   for (unsigned i = 0; i < asc.n_bufs; i++)
-      if (asc.bufs[i]) vx_buffer_release(asc.bufs[i]);
-   for (unsigned i = 0; i < asc.n_stages; i++)
-      free(asc.stages[i]);
-   free(asc.bufs);
-   free(asc.stages);
+   vp_as_cleanup(&asc);
    if (dbuf) vx_buffer_release(dbuf);
    if (scratch) vx_buffer_release(scratch);
    /* kbuf aliases *kernel_io and stays resident; the caller releases it. */

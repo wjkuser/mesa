@@ -172,7 +172,6 @@ struct vp_as_ctx;
 struct vp_as_ctx *vp_as_begin(struct pipe_screen *screen, vx_queue_h q, bool has_rtu);
 void vp_as_evict(struct pipe_screen *screen, uintptr_t base, uint64_t size);
 uint64_t vp_as_relocate(struct vp_as_ctx *c, uint64_t tlas_host);
-bool vp_as_ok(const struct vp_as_ctx *c);
 void vp_as_end(struct vp_as_ctx *c);
 
 /* A compiled compute state: llvmpipe's cso plus the Vortex kernel
