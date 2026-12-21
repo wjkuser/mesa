@@ -508,7 +508,7 @@ struct lvp_ray_tracing_group {
 
 #ifdef VP_HACKRTCORE
 struct lvp_ray_tile {
-   unsigned warp_width, block_width;
+   unsigned warp_width, block_width, threads;
    void *cso;
    struct lvp_ray_tile *next;
 };
@@ -552,6 +552,8 @@ struct lvp_pipeline {
       bool dynamic_stack_size;
 #ifdef VP_HACKRTCORE
       struct lvp_ray_tile *tiles;
+      unsigned half_rows, single_rows;
+      unsigned split_groups[5]; /* Pairing levels from 32 through 1024 threads. */
 #endif
    } rt;
 
@@ -566,7 +568,7 @@ lvp_keep_ray_inputs(nir_shader *shader);
 
 void *
 lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
-             uint32_t depth, uint32_t grid[3]);
+             uint32_t depth, struct pipe_grid_info *info);
 #endif
 
 /* Minimum requirement by the spec. */

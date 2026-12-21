@@ -1972,6 +1972,9 @@ lvp_handle_aabb_intersection(nir_builder *b, struct lvp_leaf_intersection *inter
       offsetof(struct lvp_ray_tracing_group_handle, index));
    nir_store_var(b, compiler->state.shader_record_ptr, isec_entry.shader_record_ptr, 0x1);
 
+   /* Each SBT record identifies a single intersection entry. Only
+    * unresolved lanes need to examine the remaining handles. */
+   unsigned branches = 0;
    for (uint32_t i = 0; i < compiler->pipeline->rt.group_count; i++) {
       struct lvp_ray_tracing_group *group = compiler->pipeline->rt.groups + i;
       if (group->isec_index == VK_SHADER_UNUSED_KHR)
@@ -1981,7 +1984,8 @@ lvp_handle_aabb_intersection(nir_builder *b, struct lvp_leaf_intersection *inter
 
       nir_push_if(b, nir_ieq_imm(b, isec_entry.value, group->handle.index));
       nir_function *function = lvp_call_ray_tracing_stage(b, compiler, stage);
-      nir_pop_if(b, NULL);
+      nir_push_else(b, NULL);
+      branches++;
 
       struct lvp_lower_isec_intrinsic_state isec_state = {
          .compiler = compiler,
@@ -1990,6 +1994,9 @@ lvp_handle_aabb_intersection(nir_builder *b, struct lvp_leaf_intersection *inter
       nir_shader_intrinsics_pass(b->shader, lvp_lower_isec_intrinsic,
                                  nir_metadata_none, &isec_state);
    }
+
+   for (unsigned i = 0; i < branches; ++i)
+      nir_pop_if(b, NULL);
 
    nir_push_if(b, nir_load_var(b, state->accept));
    {
@@ -2341,10 +2348,9 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
 #endif
 
 #ifdef VP_HACKRTCORE
-   /* The shader dispatcher selects the minimum pending shader ID across the
-    * warp, runs that group, and rejoins it before selecting the next group.
-    * Keeping this outside the hit/miss branch preserves the shared return
-    * boundary when lanes select different stages or skip closest-hit. */
+   /* Keep a common return boundary for all active lanes. Dispatch the
+    * smaller nonempty hit/miss cohort first, with hit winning ties.
+    * The two masks are fixed before either cohort executes. */
    nir_variable *pending_shader = nir_local_variable_create(
       b->impl, glsl_uint_type(), "pending_shader");
    nir_store_var(b, pending_shader, nir_imm_int(b, 0), 1);
@@ -2392,18 +2398,30 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
       return;
    }
 
+   /* A traversal resolves one immutable target per invocation.
+    * Rank the two cohorts once, before either can return. */
+   nir_def *is_hit = nir_load_var(b, state->traversal.hit);
+   nir_def *hits = nir_ballot(b, 1, 32, is_hit);
+   nir_def *misses = nir_ballot(b, 1, 32, nir_inot(b, is_hit));
+   nir_def *choose_hit = nir_ior(b, nir_ieq_imm(b, misses, 0),
+      nir_iand(b, nir_ine_imm(b, hits, 0),
+         nir_uge(b, nir_bit_count(b, misses), nir_bit_count(b, hits))));
+   nir_variable *turn = nir_local_variable_create(
+      b->impl, glsl_bool_type(), "dispatch_hit");
+   nir_store_var(b, turn, choose_hit, 1);
    nir_push_loop(b);
    nir_def *pending = nir_load_var(b, pending_shader);
-   nir_def *selected = nir_reduce(b, pending, .reduction_op = nir_op_umin,
-                                  .cluster_size = 0);
-   nir_push_if(b, nir_ieq_imm(b, selected, UINT32_MAX));
+   nir_def *live = nir_ine_imm(b, pending, UINT32_MAX);
+   nir_push_if(b, nir_inot(b, nir_vote_any(b, 1, live)));
    nir_jump(b, nir_jump_break);
    nir_pop_if(b, NULL);
+   nir_def *dispatch_hit = nir_load_var(b, turn);
+   nir_store_var(b, turn, nir_inot(b, dispatch_hit), 1);
+   nir_def *selected = nir_bcsel(b, nir_ieq(b, is_hit, dispatch_hit),
+                                  pending, nir_imm_int(b, UINT32_MAX));
    /* The empty target participates in the same selection as real stages. */
    nir_push_if(b, nir_ieq_imm(b, selected, 0));
-   nir_push_if(b, nir_ieq(b, pending, selected));
    nir_store_var(b, pending_shader, nir_imm_int(b, UINT32_MAX), 1);
-   nir_pop_if(b, NULL);
    nir_push_else(b, NULL);
    unsigned branches = 1;
    for (uint32_t i = 0; i < compiler->pipeline->rt.group_count; i++) {
@@ -2415,10 +2433,8 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
           stage->info.stage != MESA_SHADER_MISS)
          continue;
       nir_push_if(b, nir_ieq_imm(b, selected, group->handle.index));
-      nir_push_if(b, nir_ieq(b, pending, selected));
       lvp_call_ray_tracing_stage(b, compiler, stage);
       nir_store_var(b, pending_shader, nir_imm_int(b, UINT32_MAX), 1);
-      nir_pop_if(b, NULL);
       nir_push_else(b, NULL);
       branches++;
    }
@@ -2966,10 +2982,39 @@ lvp_prepare_continuation_predicates(nir_shader *shader)
 }
 
 #ifdef VP_HACKRTCORE
-/* The observed launch unit is a rectangle of whole subgroups. First fit
- * the short image dimension, then prefer a compact rectangle. Between
- * transposed shapes choose the one with fewer padded tiles, then smaller X.
- * The thread count comes from the raygen placement probe. */
+/* Read the aligned block size, the half-row and single-row limits, then
+ * one odd-group limit per doubling of the physical workgroup size. */
+static unsigned
+raygen_layout(struct lvp_pipeline *pipeline)
+{
+   const char *p = getenv("HACKRTCORE_RAYGEN_LAYOUT");
+   if (!p)
+      return 0;
+   char *end;
+   unsigned long limit = strtoul(p, &end, 10);
+   if (limit < 32 || limit > 1024 || !util_is_power_of_two_nonzero(limit))
+      return 0;
+
+   unsigned levels = util_logbase2(limit / 32);
+   for (unsigned i = 0; i < 2 + levels; ++i) {
+      if (*end != ',')
+         return 0;
+      p = end + 1;
+      unsigned long value = strtoul(p, &end, 10);
+      if (!(value & 1) || value > UINT_MAX)
+         return 0;
+      if (i == 0)
+         pipeline->rt.half_rows = value;
+      else if (i == 1)
+         pipeline->rt.single_rows = value;
+      else
+         pipeline->rt.split_groups[i - 2] = value;
+   }
+   return *end || pipeline->rt.single_rows > pipeline->rt.half_rows ? 0 : limit;
+}
+
+/* Choose a compact subgroup rectangle within the image extents. Group
+ * whole subgroups along the axis that avoids more padded blocks. */
 static unsigned
 ray_tile_width(uint32_t width, uint32_t height, unsigned threads,
                unsigned unit_x, unsigned unit_y)
@@ -2985,8 +3030,17 @@ ray_tile_width(uint32_t width, uint32_t height, unsigned threads,
       unsigned spill = MAX2(DIV_ROUND_UP(x, max_x), DIV_ROUND_UP(y, max_y));
       unsigned span = MAX2(x, y);
       uint64_t count = (1 + (uint64_t)(width - 1) / x) * (1 + (height - 1) / y);
-      if (spill < excess || (spill == excess &&
-          (span < side || (span == side && count < blocks)))) {
+      /* Prefer compact rectangles. When pairing whole warps, avoid
+       * rounding a three-tile edge up to four if the other axis packs
+       * exactly. Compare the padded area in equal-sized blocks. */
+      bool prefer = span < side || (span == side && count < blocks);
+      if (best && unit_x * unit_y > 1 && span != side) {
+         if (span > side)
+            prefer = count <= blocks * 3 / 4;
+         else
+            prefer = blocks > count * 3 / 4;
+      }
+      if (spill < excess || (spill == excess && prefer)) {
          best = x;
          excess = spill;
          side = span;
@@ -3028,8 +3082,10 @@ compile_ray_grid(struct lvp_pipeline *pipeline, struct lvp_ray_tile *tile)
 {
    struct lvp_shader *shader = &pipeline->shaders[MESA_SHADER_RAYGEN];
    nir_shader *nir = nir_shader_clone(NULL, shader->pipeline_nir->nir);
-   if (tile)
+   if (tile) {
+      nir->info.workgroup_size[0] = tile->threads;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_ray_tile, nir_metadata_control_flow, tile);
+   }
    const struct nir_lower_compute_system_values_options options = {0};
    NIR_PASS(_, nir, nir_lower_compute_system_values, &options);
    lvp_shader_optimize(nir);
@@ -3039,20 +3095,49 @@ compile_ray_grid(struct lvp_pipeline *pipeline, struct lvp_ray_tile *tile)
 
 void *
 lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
-             uint32_t depth, uint32_t grid[3])
+             uint32_t depth, struct pipe_grid_info *info)
 {
    struct lvp_shader *shader = &pipeline->shaders[MESA_SHADER_RAYGEN];
-   unsigned threads = shader->pipeline_nir->nir->info.workgroup_size[0];
-   unsigned wx = height == 1 ? 32 : ray_tile_width(width, height, 32, 1, 1);
-   unsigned bx = height == 1 ? threads : ray_tile_width(width, height, threads, wx, 32 / wx);
-   grid[0] = 1 + (width - 1) / bx;
-   grid[1] = 1 + (height - 1) / (threads / bx);
-   grid[2] = depth;
-   if (bx == threads)
+   unsigned limit = shader->pipeline_nir->nir->info.workgroup_size[0];
+   unsigned wx = ray_tile_width(width, height, 32, 1, 1);
+   unsigned length = MAX2(width, height);
+   unsigned breadth = MIN2(width, height);
+   unsigned rows = 1 + (length - 1) / 16;
+   /* A thin dispatch can use a 16x2 subgroup with one masked row to
+    * avoid padding to the next full row. Its lanes stay in launch order. */
+   if (breadth == 1 && length > 32 && (rows & 1) && rows <= pipeline->rt.half_rows)
+      wx = width > height ? 16 : 2;
+
+   unsigned threads = 32;
+   if (width > wx || height > 32 / wx) {
+      if (breadth <= 2) {
+         unsigned pitch = width > height ? wx : 32 / wx;
+         unsigned groups = 1 + (length - 1) / pitch;
+         for (unsigned i = 0; threads < limit && groups > 1; ++i) {
+            unsigned split = i == 0 && pitch == 16
+               ? pipeline->rt.single_rows : pipeline->rt.split_groups[i];
+            if ((groups & 1) && groups <= split)
+               break;
+            threads *= 2;
+            groups = DIV_ROUND_UP(groups, 2);
+         }
+      } else {
+         uint64_t warps = (1 + (uint64_t)(width - 1) / wx) *
+                          (1 + (height - 1) / (32 / wx));
+         while (threads < limit && threads / 32 < warps)
+            threads *= 2;
+      }
+   }
+   unsigned bx = ray_tile_width(width, height, threads, wx, 32 / wx);
+   info->block[0] = threads;
+   info->grid[0] = 1 + (width - 1) / bx;
+   info->grid[1] = 1 + (height - 1) / (threads / bx);
+   info->grid[2] = depth;
+   if (bx == limit && threads == limit)
       return shader->shader_cso;
 
    for (struct lvp_ray_tile *tile = pipeline->rt.tiles; tile; tile = tile->next) {
-      if (tile->warp_width == wx && tile->block_width == bx)
+      if (tile->warp_width == wx && tile->block_width == bx && tile->threads == threads)
          return tile->cso;
    }
    struct lvp_ray_tile *tile = calloc(1, sizeof(*tile));
@@ -3060,6 +3145,7 @@ lvp_ray_grid(struct lvp_pipeline *pipeline, uint32_t width, uint32_t height,
       return NULL;
    tile->warp_width = wx;
    tile->block_width = bx;
+   tile->threads = threads;
    tile->cso = compile_ray_grid(pipeline, tile);
    if (!tile->cso) {
       free(tile);
@@ -3110,18 +3196,11 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
 
 #ifdef VP_HACKRTCORE
    b->shader->num_uniforms = sizeof(VkTraceRaysIndirectCommand2KHR);
-   /* Single-SM validation launches one subgroup. A full GPU uses the
-    * raygen distribution unit measured with native launch IDs. */
-   const char *threads = getenv("HACKRTCORE_RAYGEN_THREADS");
-   unsigned width = 32;
-   if (threads) {
-      char *end;
-      unsigned long value = strtoul(threads, &end, 10);
-      if (*end || !value || value > 1024 || value % 32) {
-         ralloc_free(b->shader);
-         return;
-      }
-      width = value;
+   unsigned width = raygen_layout(pipeline);
+   if (!width) {
+      mesa_loge("Missing or invalid raygen distribution layout");
+      ralloc_free(b->shader);
+      return;
    }
    b->shader->info.workgroup_size[0] = width;
 #else

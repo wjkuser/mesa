@@ -212,10 +212,8 @@ vp_compile_vxbin(const struct vp_compiler_target *gpu, const char *llvm_ir, unsi
                               "-mllvm -riscv-use-rematerializable-movimm";
    /* A raygen loop can span multiple trace continuations. Hoisting
     * machine instructions across the loop keeps their results live in
-    * every resident warp. Prefer local recomputation on full-device
-    * launches. The resource descriptor still comes from actual allocation. */
-   if (getenv("HACKRTCORE_RAYGEN_THREADS") &&
-       strstr(llvm_ir, "\"vortex-rt-pipeline\"")) {
+    * every resident warp. Prefer local recomputation across calls. */
+   if (strstr(llvm_ir, "\"vortex-rt-pipeline\"")) {
       const char policy[] = " -mllvm -sink-insts-to-avoid-spills -mllvm -disable-machine-licm";
       size_t used = strlen(simt_options);
       if (used + sizeof(policy) > sizeof(simt_options))

@@ -194,8 +194,7 @@ static void *create_compute_state(struct pipe_context *pipe,
    if (ok)
       ok = vp_compile_image(screen, &screen->target, ir, &cso->normal);
    if (ok && screen->target.partitions && screen->target.xlen == 32 &&
-       !cso->lmem_size && getenv("HACKRTCORE_RAYGEN_THREADS") &&
-       strstr(ir, "\"vortex-rt-pipeline\"")) {
+       !cso->lmem_size && strstr(ir, "\"vortex-rt-pipeline\"")) {
       ok = vp_raygen_budget(cso, screen, nir->info.workgroup_size[0]);
       if (ok && cso->budget) {
          cso->ir = ir;

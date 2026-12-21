@@ -4560,7 +4560,7 @@ launch_rays(struct rendering_state *state, const VkTraceRaysIndirectCommand2KHR 
       return;
 #ifdef VP_HACKRTCORE
    void *cso = lvp_ray_grid(state->ray_tracing_pipeline, command->width,
-                            command->height, command->depth, info->grid);
+                            command->height, command->depth, info);
    if (!cso) {
       mesa_loge("Failed to compile ray launch grid");
       abort();
