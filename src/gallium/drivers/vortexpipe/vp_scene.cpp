@@ -73,13 +73,24 @@ public:
          return found->second;
       Scene child(ctx);
       child.bytes.clear();
-      if (child.build(source) != 0)
-         throw std::runtime_error("BLAS root must start its allocation");
-      uint32_t size = child.bytes.size();
-      auto *copy = static_cast<uint8_t *>(malloc(size));
-      if (!copy) throw std::bad_alloc();
-      memcpy(copy, child.bytes.data(), size);
-      uint64_t address = vp_as_resident_address(ctx, source, copy, size);
+      blake3_hash key;
+      uint32_t size = 0;
+      uint64_t address = 0;
+      auto primitives = child.collect_primitives(source);
+      const bool cacheable = child.static_fast_trace;
+      if (cacheable) {
+         child.blas_key(primitives, key);
+         address = vp_as_cached_blas(ctx, source, key, &size);
+      }
+      if (!address) {
+         if (child.build(primitives) != 0)
+            throw std::runtime_error("BLAS root must start its allocation");
+         size = child.bytes.size();
+         auto *copy = static_cast<uint8_t *>(malloc(size));
+         if (!copy) throw std::bad_alloc();
+         memcpy(copy, child.bytes.data(), size);
+         address = vp_as_resident_address(ctx, source, copy, size, cacheable ? key : nullptr);
+      }
       if (!address || address > UINT32_MAX)
          throw std::runtime_error("could not allocate addressable BLAS storage");
       Blas blas{uint32_t(address), size};
@@ -95,13 +106,40 @@ public:
       return offset;
    }
 
-   uint32_t build(const void *base)
+   using Primitives = std::vector<vortex::raytrace::BvhPrimitive>;
+   bool static_fast_trace = false;
+
+   // Hash the decoded static BLAS inputs, never host pointers, allocator
+   // padding or unused bytes in a Vulkan allocation. Stable sorting consumes
+   // the input order. The TLAS always resolves its current child addresses.
+   void blas_key(const Primitives &primitives, blake3_hash key) const
    {
-      std::vector<vortex::raytrace::BvhPrimitive> primitives;
+      struct mesa_blake3 hash;
+      _mesa_blake3_init(&hash);
+      _mesa_blake3_update(&hash, &layout, sizeof(layout));
+      for (const auto &p : primitives) {
+         _mesa_blake3_update(&hash, p.mn, sizeof(p.mn));
+         _mesa_blake3_update(&hash, p.mx, sizeof(p.mx));
+         _mesa_blake3_update(&hash, &p.no_duplicate_any_hit, sizeof(p.no_duplicate_any_hit));
+         const size_t size = p.payload.size();
+         _mesa_blake3_update(&hash, &size, sizeof(size));
+         _mesa_blake3_update(&hash, p.payload.data(), size);
+      }
+      _mesa_blake3_final(&hash, key);
+   }
+
+   Primitives collect_primitives(const void *base)
+   {
+      Primitives primitives;
       const auto flags = static_cast<const lvp_bvh_header *>(base)->build_flags;
-      const bool static_fast_trace = (flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) &&
-                                     !(flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
+      static_fast_trace = (flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) &&
+                          !(flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
       collect(static_cast<const uint8_t *>(base), LVP_BVH_ROOT_NODE, primitives, static_fast_trace);
+      return primitives;
+   }
+
+   uint32_t build(Primitives &primitives)
+   {
       std::stable_sort(primitives.begin(), primitives.end(), [](const auto &a, const auto &b) {
          VxBvhLeafHeader ah, bh;
          memcpy(&ah, a.payload.data(), sizeof(ah));
@@ -256,7 +294,8 @@ extern "C" uint8_t *
 vp_build_scene(vp_as_ctx *ctx, const void *acceleration_structure, uint32_t *size)
 try {
    Scene scene(ctx);
-   uint32_t root = scene.build(acceleration_structure);
+   auto primitives = scene.collect_primitives(acceleration_structure);
+   uint32_t root = scene.build(primitives);
    uint32_t table = scene.bytes.size();
    for (const auto &instance : scene.instances)
       scene.append(instance.matrices_and_state);

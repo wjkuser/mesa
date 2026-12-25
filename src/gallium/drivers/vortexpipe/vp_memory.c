@@ -12,7 +12,7 @@
  * shaders can then follow pointer graphs without descriptor-specific fixups.
  * Host/device copies are performed at queue dispatch boundaries.
  *
- * Allocations come from one fixed host window in first-fit order. Device
+ * Allocations come from the high end of the identity window. Device
  * addresses then depend only on the application's allocation sequence, so
  * simulated cache and bank mapping is reproducible across processes. */
 #define VP_MEMORY_WINDOW_BASE 0x40000000ull
@@ -177,7 +177,10 @@ vp_memory_init(struct pipe_screen *screen)
       return false;
    }
    util_vma_heap_init(&vps->memory_heap, VP_MEMORY_WINDOW_BASE, VP_MEMORY_WINDOW_SIZE);
-   vps->memory_heap.alloc_high = false;
+   /* Grow toward low addresses from the kernel boundary. This keeps the
+    * space below the window contiguous with its free prefix for ordinary
+    * device buffers, including large BLAS and storage buffers. */
+   vps->memory_heap.alloc_high = true;
    screen->allocate_memory = allocate_memory;
    screen->free_memory = free_memory;
    screen->resource_create = resource_create;

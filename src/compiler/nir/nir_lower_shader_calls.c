@@ -588,7 +588,7 @@ add_src_to_call_live_bitset(nir_src *src, void *state)
 static bool
 spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
                                       const nir_lower_shader_calls_options *options,
-                                      BITSET_WORD **resume_merges)
+                                      BITSET_WORD **resume_merges, bool keep_calls)
 {
    /* TODO: If a SSA def is filled more than once, we probably want to just
     *       spill it at the LCM of the fill sites so we avoid unnecessary
@@ -833,6 +833,15 @@ spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
 
          offset = ALIGN(offset, options->stack_alignment);
          max_scratch_size = MAX2(max_scratch_size, offset);
+
+         /* In a structured shader the call itself remains in the original
+          * block. Keep a temporary resume marker for SSA repair and packing. */
+         if (keep_calls) {
+            b->cursor = nir_after_instr(instr);
+            nir_rt_resume(b, .call_idx = call_idx, .stack_size = offset);
+            call_idx++;
+            continue;
+         }
 
          /* First thing on the called shader's stack is the resume address
           * followed by a pointer to the payload.
@@ -1766,6 +1775,7 @@ nir_opt_trim_stack_values(nir_shader *shader)
 struct scratch_item {
    unsigned old_offset;
    unsigned new_offset;
+   bool shared;
    unsigned bit_size;
    unsigned num_components;
    unsigned value;
@@ -1778,7 +1788,9 @@ sort_scratch_item_by_size_and_value_id(const void *_item1, const void *_item2)
    const struct scratch_item *item1 = _item1;
    const struct scratch_item *item2 = _item2;
 
-   /* By ascending value_id */
+   if (item1->shared != item2->shared)
+      return item1->shared ? -1 : 1;
+   /* Align large values first within each region. */
    if (item1->bit_size == item2->bit_size)
       return (int)item1->value - (int)item2->value;
 
@@ -1786,15 +1798,60 @@ sort_scratch_item_by_size_and_value_id(const void *_item1, const void *_item2)
    return (int)item2->bit_size - (int)item1->bit_size;
 }
 
+/* An SSA value lives in the same word at each suspension. A dominating
+ * save suffices until its definition executes again. The shader call can't
+ * address the caller's continuation words through its payload pointer. */
+static void
+reuse_trace_stores(nir_function_impl *impl, const unsigned *uses, unsigned calls)
+{
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_intrinsic_instr **stores = rzalloc_array(NULL, nir_intrinsic_instr *, impl->ssa_alloc);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_stack)
+            continue;
+         unsigned id = nir_intrinsic_value_id(store);
+         if (uses[id] != calls)
+            continue;
+         nir_intrinsic_instr *prev = stores[id];
+         if (prev && nir_intrinsic_base(prev) == nir_intrinsic_base(store) &&
+             nir_block_dominates(prev->instr.block, block)) {
+            nir_instr_remove(instr);
+         } else {
+            stores[id] = store;
+         }
+      }
+   }
+   ralloc_free(stores);
+}
+
 static bool
 nir_opt_sort_and_pack_stack(nir_shader *shader,
                             unsigned start_call_scratch,
                             unsigned stack_alignment,
-                            unsigned num_calls)
+                            unsigned num_calls, bool persistent)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
    void *mem_ctx = ralloc_context(NULL);
+   /* Reserve a common prefix for values live across every static call.
+    * Calls can reuse the rest of the frame for unrelated values. */
+   unsigned *uses = NULL;
+   if (persistent && num_calls > 1) {
+      uses = rzalloc_array(mem_ctx, unsigned, impl->ssa_alloc);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(ins, block) {
+            if (ins->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *op = nir_instr_as_intrinsic(ins);
+               if (op->intrinsic == nir_intrinsic_load_stack)
+                  ++uses[nir_intrinsic_value_id(op)];
+            }
+         }
+      }
+   }
 
    struct hash_table_u64 *value_id_to_item =
       _mesa_hash_table_u64_create(mem_ctx);
@@ -1826,6 +1883,7 @@ nir_opt_sort_and_pack_stack(nir_shader *shader,
 
             struct scratch_item item = {
                .old_offset = nir_intrinsic_base(intrin),
+               .shared = uses && uses[value_id] == num_calls,
                .bit_size = def->bit_size,
                .num_components = def->num_components,
                .value = value_id,
@@ -1892,10 +1950,11 @@ nir_opt_sort_and_pack_stack(nir_shader *shader,
       }
    }
 
+   if (uses)
+      reuse_trace_stores(impl, uses, num_calls);
    ralloc_free(mem_ctx);
 
-   nir_shader_preserve_all_metadata(shader);
-
+   nir_progress(true, impl, nir_metadata_control_flow);
    return true;
 }
 
@@ -2102,34 +2161,9 @@ should_vectorize(unsigned align_mul,
                                  low, high, state->driver_data);
 }
 
-/** Lower shader call instructions to split shaders.
- *
- * Shader calls can be split into an initial shader and a series of "resume"
- * shaders.   When the shader is first invoked, it is the initial shader which
- * is executed.  At any point in the initial shader or any one of the resume
- * shaders, a shader call operation may be performed.  The possible shader call
- * operations are:
- *
- *  - trace_ray
- *  - report_ray_intersection
- *  - execute_callable
- *
- * When a shader call operation is performed, we push all live values to the
- * stack,call rt_trace_ray/rt_execute_callable and then kill the shader. Once
- * the operation we invoked is complete, a callee shader will return execution
- * to the respective resume shader. The resume shader pops the contents off
- * the stack and picks up where the calling shader left off.
- *
- * Stack management is assumed to be done after this pass. Call
- * instructions and their resumes get annotated with stack information that
- * should be enough for the backend to implement proper stack management.
- */
-bool
-nir_lower_shader_calls(nir_shader *shader,
-                       const nir_lower_shader_calls_options *options,
-                       nir_shader ***resume_shaders_out,
-                       uint32_t *num_resume_shaders_out,
-                       void *mem_ctx)
+static unsigned
+prepare_call_stack(nir_shader *shader, const nir_lower_shader_calls_options *options,
+                   BITSET_WORD ***merges)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
@@ -2143,8 +2177,7 @@ nir_lower_shader_calls(nir_shader *shader,
 
    if (num_calls == 0) {
       nir_shader_preserve_all_metadata(shader);
-      *num_resume_shaders_out = 0;
-      return false;
+      return 0;
    }
 
    /* Some intrinsics not only can't be re-materialized but aren't preserved
@@ -2180,17 +2213,58 @@ nir_lower_shader_calls(nir_shader *shader,
    /* No pass between spill insertion and cloning changes the CFG. Each
     * resume inherits the producer blocks identified at its own call. */
    BITSET_WORD **resume_merges = NULL;
-   if (options->remat_merged_ray_inputs && shader->info.stage == MESA_SHADER_RAYGEN)
+   if (merges && options->remat_merged_ray_inputs && shader->info.stage == MESA_SHADER_RAYGEN)
       resume_merges = rzalloc_array(NULL, BITSET_WORD *, num_calls);
 
    NIR_PASS(_, shader, spill_ssa_defs_and_lower_shader_calls,
-            num_calls, options, resume_merges);
+            num_calls, options, resume_merges, !merges);
 
    NIR_PASS(_, shader, nir_opt_remove_phis);
 
    NIR_PASS(_, shader, nir_opt_trim_stack_values);
    NIR_PASS(_, shader, nir_opt_sort_and_pack_stack,
-            start_call_scratch, options->stack_alignment, num_calls);
+            start_call_scratch, options->stack_alignment, num_calls, !merges);
+
+   if (merges)
+      *merges = resume_merges;
+   return num_calls;
+}
+
+/** Lower shader call instructions to split shaders.
+ *
+ * Shader calls can be split into an initial shader and a series of "resume"
+ * shaders.   When the shader is first invoked, it is the initial shader which
+ * is executed.  At any point in the initial shader or any one of the resume
+ * shaders, a shader call operation may be performed.  The possible shader call
+ * operations are:
+ *
+ *  - trace_ray
+ *  - report_ray_intersection
+ *  - execute_callable
+ *
+ * When a shader call operation is performed, we push all live values to the
+ * stack,call rt_trace_ray/rt_execute_callable and then kill the shader. Once
+ * the operation we invoked is complete, a callee shader will return execution
+ * to the respective resume shader. The resume shader pops the contents off
+ * the stack and picks up where the calling shader left off.
+ *
+ * Stack management is assumed to be done after this pass. Call
+ * instructions and their resumes get annotated with stack information that
+ * should be enough for the backend to implement proper stack management.
+ */
+bool
+nir_lower_shader_calls(nir_shader *shader,
+                       const nir_lower_shader_calls_options *options,
+                       nir_shader ***resume_shaders_out,
+                       uint32_t *num_resume_shaders_out,
+                       void *mem_ctx)
+{
+   BITSET_WORD **resume_merges = NULL;
+   unsigned num_calls = prepare_call_stack(shader, options, &resume_merges);
+   if (!num_calls) {
+      *num_resume_shaders_out = 0;
+      return false;
+   }
 
    /* Make N copies of our shader */
    nir_shader **resume_shaders = ralloc_array(mem_ctx, nir_shader *, num_calls);
@@ -2279,4 +2353,282 @@ nir_lower_shader_calls(nir_shader *shader,
    *num_resume_shaders_out = num_calls;
 
    return true;
+}
+
+/* A resumed value can reach the next iteration either through a reload
+ * or through the bypass edge of a conditional call. Neither changes it. */
+static bool
+unchanged_slot(nir_def *value, nir_def *entry, unsigned id, struct set *seen)
+{
+   if (value == entry || _mesa_set_search(seen, value))
+      return true;
+   nir_instr *ins = value->parent_instr;
+   if (ins->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(ins);
+      return load->intrinsic == nir_intrinsic_load_stack &&
+             nir_intrinsic_value_id(load) == id;
+   }
+   if (ins->type != nir_instr_type_phi)
+      return false;
+
+   _mesa_set_add(seen, value);
+   nir_foreach_phi_src(src, nir_instr_as_phi(ins)) {
+      if (!unchanged_slot(src->src.ssa, entry, id, seen))
+         return false;
+   }
+   return true;
+}
+
+/* Lift invariant saves out of a suspension loop when it owns its frame
+ * throughout the loop. Other calls may alias a single-site slot. */
+static void
+lift_trace_stores(nir_function_impl *impl)
+{
+   nir_metadata_require(impl, nir_metadata_dominance);
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   nir_foreach_block(block, impl) {
+      bool has_store = false;
+      nir_foreach_instr(ins, block) {
+         if (ins->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_store_stack)
+            has_store = true;
+      }
+      if (!has_store)
+         continue;
+      nir_cf_node *scope = block->cf_node.parent;
+      while (scope && scope->type != nir_cf_node_loop)
+         scope = scope->parent;
+      if (!scope)
+         continue;
+      unsigned suspensions = 0;
+      nir_foreach_block_in_cf_node(inner, scope) {
+         nir_foreach_instr(ins, inner) {
+            if (ins->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_rt_resume)
+               ++suspensions;
+         }
+      }
+      if (suspensions != 1)
+         continue;
+
+      nir_block *header = nir_loop_first_block(nir_cf_node_as_loop(scope));
+      nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(scope));
+      nir_foreach_instr_safe(ins, block) {
+         if (ins->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(ins);
+         if (store->intrinsic != nir_intrinsic_store_stack)
+            continue;
+         nir_def *value = store->src[0].ssa;
+         nir_instr *def = value->parent_instr;
+         if (def->type != nir_instr_type_phi || def->block != header)
+            continue;
+         nir_phi_instr *phi = nir_instr_as_phi(def);
+         nir_def *initial = nir_phi_get_src_from_block(phi, pre)->src.ssa;
+         if (!nir_block_dominates(initial->parent_instr->block, pre))
+            continue;
+         bool same = true;
+         _mesa_set_clear(seen, NULL);
+         nir_foreach_phi_src(src, phi) {
+            if (src->pred != pre &&
+                !unchanged_slot(src->src.ssa, value, nir_intrinsic_value_id(store), seen)) {
+               same = false;
+               break;
+            }
+         }
+         if (same) {
+            nir_src_rewrite(&store->src[0], initial);
+            nir_instr_move(nir_after_block_before_jump(pre), ins);
+         }
+      }
+   }
+   _mesa_set_destroy(seen, NULL);
+}
+
+/* A continuation loop often carries the same saved value through every
+ * resume, using it only on exit. Reload the slot there, after checking
+ * both the entry value and all of the possible writes to its bytes. */
+static bool
+same_trace_word(nir_intrinsic_instr *mem, nir_intrinsic_instr *load)
+{
+   return nir_intrinsic_value_id(mem) == nir_intrinsic_value_id(load) &&
+          nir_intrinsic_base(mem) == nir_intrinsic_base(load) &&
+          mem->num_components == load->num_components;
+}
+
+static bool
+touches_trace_word(nir_instr *ins, nir_intrinsic_instr *load)
+{
+   if (ins->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *st = nir_instr_as_intrinsic(ins);
+   if (st->intrinsic != nir_intrinsic_store_stack)
+      return false;
+   unsigned begin = nir_intrinsic_base(load);
+   unsigned off = nir_intrinsic_base(st);
+   return off < begin + load->def.num_components * load->def.bit_size / 8 &&
+          begin < off + st->num_components * st->src[0].ssa->bit_size / 8;
+}
+
+static bool
+trace_loop_slot(nir_cf_node *loop, nir_intrinsic_instr *load)
+{
+   nir_foreach_block_in_cf_node(block, loop) {
+      nir_foreach_instr(ins, block) {
+         if (touches_trace_word(ins, load))
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool
+only_forwarded(nir_def *value, nir_def *header, nir_intrinsic_instr *load,
+               struct set *seen)
+{
+   if (header == value || _mesa_set_search(seen, value))
+      return true;
+   nir_instr *ins = value->parent_instr;
+   if (ins->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *src = nir_instr_as_intrinsic(ins);
+      return src->intrinsic == nir_intrinsic_load_stack && same_trace_word(src, load);
+   }
+   if (ins->type != nir_instr_type_phi)
+      return false;
+   _mesa_set_add(seen, value);
+   nir_foreach_phi_src(src, nir_instr_as_phi(ins)) {
+      if (!only_forwarded(src->src.ssa, header, load, seen))
+         return false;
+   }
+   return true;
+}
+
+static void
+defer_trace_reloads(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   nir_foreach_block(block, impl) {
+      nir_cf_node *loop = block->cf_node.parent;
+      if (!loop || loop->type != nir_cf_node_loop ||
+          block != nir_loop_first_block(nir_cf_node_as_loop(loop)))
+         continue;
+      nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(loop));
+      nir_block *exit = nir_cf_node_as_block(nir_cf_node_next(loop));
+      nir_foreach_phi(phi, block) {
+         nir_instr *entry = nir_phi_get_src_from_block(phi, pre)->src.ssa->parent_instr;
+         if (entry->type != nir_instr_type_intrinsic || !nir_block_is_reachable(pre))
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(entry);
+         /* Stores on intervening paths could have replaced this value. */
+         if (load->intrinsic != nir_intrinsic_load_stack ||
+             !trace_loop_slot(loop, load))
+            continue;
+
+         /* A straight-line path to the loop, with no intervening stores. */
+         bool stable = true;
+         nir_block *from = entry->block;
+         nir_block *at = pre;
+         while (true) {
+            nir_foreach_instr_reverse(cur, at) {
+               if (cur == entry)
+                  break;
+               if (touches_trace_word(cur, load)) {
+                  stable = false;
+                  break;
+               }
+            }
+            if (!stable || from == at)
+               break;
+            if (at->predecessors->entries != 1 || !nir_block_dominates(from, at)) {
+               stable = false;
+               break;
+            }
+            at = (nir_block *)_mesa_set_next_entry(at->predecessors, NULL)->key;
+         }
+         if (!stable)
+            continue;
+         _mesa_set_clear(seen, NULL);
+         nir_foreach_phi_src(src, phi) {
+            if (!only_forwarded(src->src.ssa, &phi->def, load, seen)) {
+               stable = false;
+               break;
+            }
+         }
+         if (!stable)
+            continue;
+
+         nir_instr *late = NULL;
+         nir_foreach_use_safe(src, &phi->def) {
+            nir_instr *user = nir_src_parent_instr(src);
+            nir_block *use = user->type == nir_instr_type_phi ?
+                             list_entry(src, nir_phi_src, src)->pred : user->block;
+            if (!nir_block_dominates(exit, use))
+               continue;
+            if (!late) {
+               late = nir_instr_clone(shader, entry);
+               nir_instr_insert(nir_before_block_after_phis(exit), late);
+            }
+            nir_src_rewrite(src, &nir_instr_as_intrinsic(late)->def);
+         }
+      }
+   }
+   _mesa_set_destroy(seen, NULL);
+   nir_progress(true, impl, nir_metadata_control_flow);
+   nir_opt_dce(shader);
+}
+
+/* A loop-preserving backend resumes at the call site. Keep the packed
+ * continuation slots separate from payload variables until after inlining. */
+unsigned
+nir_preserve_trace_locals(nir_shader *shader,
+                          const nir_lower_shader_calls_options *options)
+{
+   /* Stack intrinsics name a different address space from payload scratch. */
+   const unsigned scratch = shader->scratch_size;
+   shader->scratch_size = 0;
+   const unsigned calls = prepare_call_stack(shader, options, NULL);
+   shader->scratch_size = scratch;
+   if (!calls)
+      return 0;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   lift_trace_stores(impl);
+   defer_trace_reloads(shader);
+
+   unsigned bytes = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_rt_resume) {
+            bytes = MAX2(bytes, nir_intrinsic_stack_size(in));
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return bytes;
+}
+
+void
+nir_lower_trace_locals(nir_shader *shader, unsigned bytes, unsigned alignment)
+{
+   unsigned start = ALIGN(shader->scratch_size, alignment);
+   nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_load_stack ||
+             in->intrinsic == nir_intrinsic_store_stack) {
+            assert(nir_intrinsic_base(in) < bytes);
+            nir_intrinsic_set_base(in, start + nir_intrinsic_base(in));
+         }
+      }
+   }
+   shader->scratch_size = start + bytes;
+   NIR_PASS(_, shader, nir_lower_stack_to_scratch, nir_address_format_32bit_offset);
 }

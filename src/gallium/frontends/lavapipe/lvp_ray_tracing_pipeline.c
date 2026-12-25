@@ -2411,10 +2411,6 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
    nir_store_var(b, turn, choose_hit, 1);
    nir_push_loop(b);
    nir_def *pending = nir_load_var(b, pending_shader);
-   nir_def *live = nir_ine_imm(b, pending, UINT32_MAX);
-   nir_push_if(b, nir_inot(b, nir_vote_any(b, 1, live)));
-   nir_jump(b, nir_jump_break);
-   nir_pop_if(b, NULL);
    nir_def *dispatch_hit = nir_load_var(b, turn);
    nir_store_var(b, turn, nir_inot(b, dispatch_hit), 1);
    nir_def *selected = nir_bcsel(b, nir_ieq(b, is_hit, dispatch_hit),
@@ -2440,6 +2436,13 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
    }
    for (unsigned i = 0; i < branches; ++i)
       nir_pop_if(b, NULL);
+   /* Traversal returns one immutable hit or miss target per lane.
+    * Select both classes in their measured order. A single-class warp
+    * finishes in one pass. The second class always finishes in two.
+    * No subgroup vote across diverging continuation iterations. */
+   nir_def *one_class = nir_ior(b, nir_ieq_imm(b, hits, 0),
+                                nir_ieq_imm(b, misses, 0));
+   nir_break_if(b, nir_ior(b, one_class, nir_ine(b, dispatch_hit, choose_hit)));
    nir_pop_loop(b, NULL);
 #else
    nir_push_if(b, nir_load_var(b, state->traversal.hit));
@@ -3232,6 +3235,7 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    bool other_trace = false;
    bool has_flat_raygen = false;
    bool has_structured_raygen = false;
+   unsigned trace_locals = 0;
    compiler.structured_callable_pc = compiler.callable_pc;
    compiler.unified_calls = create_info->maxPipelineRayRecursionDepth <= 1;
    for (unsigned i = 0; i < pipeline->rt.stage_count; ++i) {
@@ -3420,6 +3424,16 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       NIR_PASS(_, callable->stage, lvp_keep_ray_inputs);
       /* Keeping the original loop lets the SIMT join collect its exits.
        * Suspension advances returning lanes directly to their next trace. */
+      if (stage->info.stage == MESA_SHADER_RAYGEN && callable->structured) {
+         unsigned bytes = nir_preserve_trace_locals(callable->stage, &options);
+         /* Ray generation entry points are mutually exclusive. Size the
+          * private area for the largest frame, retaining per-stage sizes
+          * for vkGetRayTracingShaderGroupStackSizeKHR. */
+         if (bytes) {
+            pipeline->rt.stage_stack_sizes[i] = ALIGN(callable->stage->scratch_size, 16) + bytes;
+            trace_locals = MAX2(trace_locals, bytes);
+         }
+      }
       if (suspend_loops && callable->structured)
          lvp_suspend_trace_loops(callable->stage);
       if (!callable->structured)
@@ -3753,6 +3767,12 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    }
    if (implementations == 1 && scratch_private && !pipeline->rt.dynamic_stack_size) {
       NIR_PASS(_, b->shader, nir_lower_scratch_to_var);
+      lvp_shader_optimize(b->shader);
+   }
+   if (trace_locals) {
+      unsigned scratch = b->shader->scratch_size;
+      nir_lower_trace_locals(b->shader, trace_locals, 16);
+      pipeline->rt.stack_size += b->shader->scratch_size - scratch;
       lvp_shader_optimize(b->shader);
    }
 #endif

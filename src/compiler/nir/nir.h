@@ -5169,6 +5169,15 @@ typedef struct nir_lower_shader_calls_options {
    void *should_remat_data;
 } nir_lower_shader_calls_options;
 
+/* Local continuations for backends that retain the original control flow.
+ * The returned frame size is relative to its own base. Relocate it once
+ * after inlining, when the size of the ordinary private data is known. */
+unsigned
+nir_preserve_trace_locals(nir_shader *shader,
+                          const nir_lower_shader_calls_options *options);
+void
+nir_lower_trace_locals(nir_shader *shader, unsigned bytes, unsigned alignment);
+
 bool
 nir_lower_shader_calls(nir_shader *shader,
                        const nir_lower_shader_calls_options *options,

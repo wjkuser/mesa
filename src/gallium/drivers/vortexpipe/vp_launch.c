@@ -37,6 +37,7 @@
 #include <math.h>
 
 #include "util/log.h"
+#include "util/mesa-blake3.h"
 
 /* The i64 arg-block layout (VP_ARG_SLOTS, VP_ARG_SSBO_BASE) is the kernel ABI
  * defined in vp_nir_to_llvm.h — shared with the NIR->LLVM arg[i] reads. */
@@ -106,6 +107,8 @@ struct vp_as_resident {
    uint32_t size;
    vx_buffer_h buffer;
    uint64_t address;
+   bool has_blas_key;
+   blake3_hash blas_key;
    struct vp_as_resident *next;
 };
 
@@ -129,9 +132,37 @@ vp_as_evict(struct pipe_screen *screen, uintptr_t base, uint64_t size)
    simple_mtx_unlock(&vps->resident_lock);
 }
 
+#ifdef VP_HACKRTCORE
+/* A hit retains the very same device allocation as the output comparison
+ * below. Eviction and replacement remove the key with that allocation. */
+uint64_t
+vp_as_cached_blas(struct vp_as_ctx *c, const void *source,
+                  const blake3_hash key, uint32_t *size)
+{
+   if (!vp_as_reserve(c))
+      return 0;
+   struct vp_screen *vps = vp_reg_get(c->screen);
+   simple_mtx_lock(&vps->resident_lock);
+   uint64_t address = 0;
+   for (struct vp_as_resident *e = vps->as_resident; e; e = e->next) {
+      if (e->source != (uintptr_t)source)
+         continue;
+      if (e->has_blas_key && !memcmp(e->blas_key, key, sizeof(e->blas_key))) {
+         vx_buffer_retain(e->buffer);
+         c->bufs[c->n_bufs++] = e->buffer;
+         address = e->address;
+         *size = e->size;
+      }
+      break;
+   }
+   simple_mtx_unlock(&vps->resident_lock);
+   return address;
+}
+#endif
+
 uint64_t
 vp_as_resident_address(struct vp_as_ctx *c, const void *source,
-                       uint8_t *scene, uint32_t size)
+                       uint8_t *scene, uint32_t size, const blake3_hash blas_key)
 {
    if (!vp_as_reserve(c)) {
       free(scene);
@@ -144,6 +175,10 @@ vp_as_resident_address(struct vp_as_ctx *c, const void *source,
       link = &(*link)->next;
    struct vp_as_resident *entry = *link;
    if (entry && entry->size == size && !memcmp(entry->bytes, scene, size)) {
+      if (blas_key) {
+         memcpy(entry->blas_key, blas_key, sizeof(entry->blas_key));
+         entry->has_blas_key = true;
+      }
       vx_buffer_retain(entry->buffer);
       c->bufs[c->n_bufs++] = entry->buffer;
       uint64_t address = entry->address;
@@ -163,6 +198,10 @@ vp_as_resident_address(struct vp_as_ctx *c, const void *source,
       goto fail;
    }
    memcpy(fresh->bytes, scene, size);
+   if (blas_key) {
+      memcpy(fresh->blas_key, blas_key, sizeof(fresh->blas_key));
+      fresh->has_blas_key = true;
+   }
    fresh->source = (uintptr_t)source;
    fresh->size = size;
    if (vx_enqueue_write(c->q, fresh->buffer, 0, scene, size, 0, NULL, NULL) != VX_SUCCESS)
@@ -694,7 +733,7 @@ vp_transcode_as(struct vp_as_ctx *c, const void *tlas_host)
    if (!scene)
       return 0;
 
-   return vp_as_resident_address(c, tlas_host, scene, size);
+   return vp_as_resident_address(c, tlas_host, scene, size, NULL);
 }
 
 struct vp_as_ctx *
@@ -904,7 +943,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
                if (!packed)
                   goto done;
                descriptor.texture.base = vp_as_resident_address(&asc, src.texture.base,
-                                                                  packed, bytes);
+                                                              packed, bytes, NULL);
                if (!descriptor.texture.base)
                   goto done;
             }
