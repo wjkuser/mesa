@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "vp_memory.h"
+#include "vp_public.h"
+#ifdef VP_HACKRTCORE
+#include "vortex.h"
+#include "registers.h"
+#endif
 #include "vp_private.h"
 #include "llvmpipe/lp_texture.h"
 #include "util/log.h"
@@ -21,6 +26,7 @@ struct vp_memory {
    struct llvmpipe_memory_allocation backing;
    vx_buffer_h buffer;
    struct pipe_resource *owner;
+   bool host_uniform;
    struct vp_memory *next;
 };
 
@@ -140,6 +146,47 @@ vp_memory_lookup(struct pipe_screen *screen, const void *host, uint32_t size,
    simple_mtx_unlock(&vps->resident_lock);
    return false;
 }
+
+#ifdef VP_HACKRTCORE
+bool
+vp_separate_host_memory(struct pipe_screen *screen)
+{
+   if (screen->allocate_memory != allocate_memory)
+      return false;
+   /* A nonlocal heap is advertised only for a measured host-memory path. */
+   return getenv("HACKRTCORE_CONSTANT_HOST_REFILL_EXTRA_CYCLES") != NULL;
+}
+
+void
+vp_bind_host_uniform(struct pipe_screen *screen, struct pipe_memory_allocation *allocation)
+{
+   if (!allocation || screen->allocate_memory != allocate_memory)
+      return;
+   struct vp_screen *vps = vp_reg_get(screen);
+   simple_mtx_lock(&vps->resident_lock);
+   ((struct vp_memory *)allocation)->host_uniform = true;
+   simple_mtx_unlock(&vps->resident_lock);
+}
+
+bool
+vp_submit_host_uniforms(struct pipe_screen *screen)
+{
+   if (!vp_separate_host_memory(screen))
+      return true;
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint32_t cycles = strtoul(getenv("HACKRTCORE_CONSTANT_HOST_REFILL_EXTRA_CYCLES"), NULL, 10);
+   simple_mtx_lock(&vps->resident_lock);
+   bool ok = vx_dcr_write(vps->dev, VX_DCR_HOST_REFILL, cycles) == 0;
+   for (struct vp_memory *mem = vps->memory; ok && mem; mem = mem->next) {
+      if (!mem->host_uniform)
+         continue;
+      ok = vx_dcr_write(vps->dev, VX_DCR_HOST_BASE, (uintptr_t)mem->backing.cpu_addr) == 0 &&
+           vx_dcr_write(vps->dev, VX_DCR_HOST_BYTES, mem->backing.size) == 0;
+   }
+   simple_mtx_unlock(&vps->resident_lock);
+   return ok;
+}
+#endif
 
 vx_result_t
 vp_memory_transfer(struct pipe_screen *screen, vx_queue_h queue, bool readback)

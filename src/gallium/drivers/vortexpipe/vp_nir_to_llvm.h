@@ -24,7 +24,7 @@ struct LLVMOpaqueValue;
 bool vp_rt_flags_have_mask(struct LLVMOpaqueModule *module, struct LLVMOpaqueValue *flags,
                            uint32_t mask);
 void vp_specialize_query_flags(struct LLVMOpaqueValue *capture);
-void vp_lower_rt_resume_loops(struct LLVMOpaqueModule *module);
+void vp_lower_rt_resume_loops(struct LLVMOpaqueModule *module, struct LLVMOpaqueValue *frame);
 
 /* Vertex-shader output layout. vortexpipe's VS kernel
  * writes one record per vertex into a device buffer; the draw

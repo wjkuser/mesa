@@ -10,10 +10,7 @@ struct vp_compute_image {
 };
 
 struct vp_cso {
-   struct vp_compute_image normal, compact;
-   char *ir;
-   uint64_t resident_grid;
-   unsigned budget;
+   struct vp_compute_image image;
    unsigned lmem_size;
    unsigned scratch_size;
    struct vp_desc descs[VP_MAX_DESCS];

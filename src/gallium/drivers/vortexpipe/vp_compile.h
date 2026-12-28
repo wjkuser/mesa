@@ -20,6 +20,7 @@ extern "C" {
 struct vp_compiler_target {
    unsigned xlen;
    bool native_redux;
+   unsigned warp_size;
 #define VP_RESOURCE(field, key, option) unsigned field;
 #include "vp_register_resources.def"
 #undef VP_RESOURCE

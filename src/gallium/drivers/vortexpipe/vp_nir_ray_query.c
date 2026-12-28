@@ -68,7 +68,7 @@ static const unsigned hit_slots[] = {
    VX_RT_OBJECT_RAY_DIRECTION, VX_RT_OBJECT_RAY_DIRECTION + 1, VX_RT_OBJECT_RAY_DIRECTION + 2,
    VX_RT_HIT_T, VX_RT_HIT_BARY_U, VX_RT_HIT_BARY_V, VX_RT_HIT_ATTR_0,
    VX_RT_HIT_PRIMITIVE_ID, VX_RT_HIT_INSTANCE_ID, VX_RT_HIT_GEOMETRY_INDEX,
-   VX_RT_HIT_INSTANCE_CUSTOM, VX_RT_HIT_FLAGS,
+   VX_RT_HIT_INSTANCE_SBT, VX_RT_HIT_FLAGS,
 };
 
 enum instance_field { INSTANCE_BLAS, INSTANCE_CUSTOM, INSTANCE_OTW };
@@ -318,27 +318,23 @@ next_leaf(nir_builder *b, nir_deref_instr *state, nir_def *context)
 
 static nir_def *instance_record(nir_builder *b, nir_deref_instr *state, unsigned bank);
 
-/* Whether the RT unit evaluates opacity micromaps (Ada and later). Without it,
- * as on Ampere, the driver checks for an attached micromap in SM code at every
- * triangle candidate and at completion: a dependent load of the instance
- * record and of its flags, then a flag test. The native 3090 RayQuery SASS has
- * this path; the 4060 SASS has none. An attached micromap makes the hit
- * non-opaque. The scene builders attach none. */
 static bool
-omm_engine(void)
+profile_flag(const char *name)
 {
-   const char *value = getenv("HACKRTCORE_RTU_OMM_ENGINE");
+   const char *value = getenv(name);
    if (!value || (strcmp(value, "0") && strcmp(value, "1"))) {
-      fprintf(stderr, "vortexpipe: HACKRTCORE_RTU_OMM_ENGINE requires a public target profile\n");
+      fprintf(stderr, "vortexpipe: missing or invalid binary attribute %s\n", name);
       abort();
    }
    return strcmp(value, "0") != 0;
 }
 
+/* Without hardware micromap handling the shader checks instance flags
+ * before accepting an opaque candidate. */
 static void
 check_micromap(nir_builder *b, nir_deref_instr *state, unsigned bank)
 {
-   if (omm_engine())
+   if (profile_flag("HACKRTCORE_RT_OPACITY_MICROMAPS"))
       return;
    nir_def *flags = nir_load_global_constant(b, nir_u2u64(b, nir_iadd_imm(b,
       instance_record(b, state, bank), RTU_INSTANCE_METADATA_FLAGS_OFFSET)), 4, 1, 32);
@@ -351,18 +347,11 @@ check_micromap(nir_builder *b, nir_deref_instr *state, unsigned bank)
 static void
 snapshot_terminal(nir_builder *b, nir_deref_instr *state, nir_def *status, nir_def *distance, nir_def *record)
 {
-   /* Completion and a committed hit are different results. Native query
-    * lowering classifies the returned record before decoding hit attributes;
-    * a miss has no instance record for the software micromap check either. */
+   /* The committed TraceRay record has already passed the opacity test.
+    * Terminal consumers read hit type and attributes. Only candidates
+    * require software opacity classification. A miss has no attributes. */
    nir_push_if(b, nir_ieq_imm(b, status, VX_RT_STS_DONE_HIT));
    snapshot(b, state, Q_COMMITTED, status, false, distance, record);
-   /* A reported procedural intersection has no triangle opacity map. */
-   if (!omm_engine()) {
-      nir_def *flags = load(b, state, Q_COMMITTED + VX_RT_HIT_FLAGS);
-      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, flags, VX_RT_HIT_PROCEDURAL), 0));
-      check_micromap(b, state, Q_COMMITTED);
-      nir_pop_if(b, NULL);
-   }
    nir_push_else(b, NULL);
    store(b, state, Q_COMMITTED + VX_RT_HIT_FLAGS, nir_imm_int(b, 0));
    nir_pop_if(b, NULL);
@@ -596,13 +585,11 @@ query_value(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *state, uns
    case nir_ray_query_value_intersection_instance_id:
       return load(b, state, bank + VX_RT_HIT_INSTANCE_ID);
    case nir_ray_query_value_intersection_instance_custom_index: {
-      nir_def *value = load(b, state, bank + VX_RT_HIT_INSTANCE_CUSTOM);
-      nir_push_if(b, nir_ieq_imm(b, value, RTU_INSTANCE_CUSTOM_FROM_TABLE));
+      /* The hit supplies an instance ordinal and its SBT offset. The
+       * user index is a separate shader-visible field of the instance. */
       nir_def *address = instance_field_address(b, state,
          load(b, state, bank + VX_RT_HIT_INSTANCE_ID), INSTANCE_CUSTOM);
-      nir_def *custom = nir_load_global_constant(b, nir_u2u64(b, address), 4, 1, 32);
-      nir_pop_if(b, NULL);
-      return nir_if_phi(b, custom, value);
+      return nir_load_global_constant(b, nir_u2u64(b, address), 4, 1, 32);
    }
    case nir_ray_query_value_intersection_front_face:
       return nir_ieq_imm(b, load(b, state, bank + VX_RT_HIT_ATTR_0), 0xfe);
@@ -618,8 +605,7 @@ query_value(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *state, uns
    case nir_ray_query_value_flags: return load(b, state, Q_FLAGS);
    case nir_ray_query_value_tmin: return load(b, state, Q_MIN);
    case nir_ray_query_value_intersection_instance_sbt_index:
-      return nir_load_global_constant(b, nir_u2u64(b, nir_iadd_imm(b,
-         instance_record(b, state, bank), RTU_INSTANCE_METADATA_SBT_OFFSET)), 4, 1, 32);
+      return load(b, state, bank + VX_RT_HIT_INSTANCE_SBT);
    case nir_ray_query_value_intersection_object_to_world:
    case nir_ray_query_value_intersection_world_to_object: {
       unsigned offset = nir_intrinsic_column(in) * 4;
@@ -673,19 +659,20 @@ static_request_flags(nir_src src)
    return static_request_flags(alu->src[0].src) | static_request_flags(alu->src[1].src);
 }
 
-/* Native queries always register four fields. Additional fields can be
- * required even for a type-only consumer. The compiler probe validates the
- * selector order before exporting the number of fields in each group. */
+/* The four fixed reads are implicit. A query may request additional
+ * selectors unconditionally, even with a type-only consumer. */
 static unsigned
-query_return_flags(const char *profile, char minimum)
+query_default_flags(void)
 {
-   const char *count = getenv(profile);
-   if (!count || count[0] < minimum || count[0] > '6' || count[1]) {
-      fprintf(stderr, "vortexpipe: %s requires a measured query return ABI\n", profile);
-      abort();
-   }
-   return (count[0] >= '5' ? VX_RT_FLAG_READ_INSTANCE : 0) |
-          (count[0] == '6' ? VX_RT_FLAG_READ_HIT_DATA : 0);
+   const char *reads = getenv("HACKRTCORE_COMPILER_QUERY_DEFAULT_READS");
+   if (reads && !reads[0])
+      return 0;
+   if (reads && !strcmp(reads, "instance"))
+      return VX_RT_FLAG_READ_INSTANCE;
+   if (reads && !strcmp(reads, "instance,hit_data"))
+      return VX_RT_FLAG_READ_INSTANCE | VX_RT_FLAG_READ_HIT_DATA;
+   fprintf(stderr, "vortexpipe: missing or invalid query default selectors\n");
+   abort();
 }
 
 /* A variable may serve multiple consumers, including dynamically indexed
@@ -693,7 +680,7 @@ query_return_flags(const char *profile, char minimum)
 static unsigned
 return_flags(nir_function_impl *impl, nir_variable *query_var)
 {
-   unsigned flags = query_return_flags("HACKRTCORE_TRACE_QUERY_RETURN_FIELDS", '4');
+   unsigned flags = query_default_flags();
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic) continue;
@@ -703,7 +690,9 @@ return_flags(nir_function_impl *impl, nir_variable *query_var)
             continue;
          switch (nir_intrinsic_ray_query_value(in)) {
          case nir_ray_query_value_intersection_geometry_index:
-            flags |= query_return_flags("HACKRTCORE_TRACE_QUERY_GEOMETRY_FIELDS", '5');
+            flags |= VX_RT_FLAG_READ_INSTANCE;
+            if (profile_flag("HACKRTCORE_COMPILER_QUERY_GEOMETRY_HIT_DATA"))
+               flags |= VX_RT_FLAG_READ_HIT_DATA;
             break;
          case nir_ray_query_value_intersection_primitive_index:
          case nir_ray_query_value_intersection_object_ray_origin:

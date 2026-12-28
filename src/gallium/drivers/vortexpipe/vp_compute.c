@@ -92,38 +92,8 @@ vp_image_registers(const struct vp_compute_image *image)
    return 0;
 }
 
-/* The register allocator can exchange spills for resident warps. Only
- * consider that trade when another group can actually use the space.
- * The busiest partition must fit its share of the entire resident set. */
-static bool
-vp_raygen_budget(struct vp_cso *cso, struct vp_screen *screen, unsigned threads)
-{
-   const struct vp_compiler_target *gpu = &screen->target;
-   uint64_t cores, slots;
-   if (vx_device_query(screen->dev, VX_CAPS_NUM_CORES, &cores) ||
-       vx_device_query(screen->dev, VX_CAPS_NUM_WARPS, &slots) || !cores || !slots)
-      return false;
-   unsigned words = vp_image_registers(&cso->normal);
-   if (!words || !gpu->warp_size || !threads || !gpu->granule ||
-       gpu->granule % gpu->warp_size)
-      return false;
-
-   unsigned warps = DIV_ROUND_UP(threads, gpu->warp_size);
-   unsigned unit = gpu->granule / gpu->warp_size;
-   unsigned capacity = gpu->words / gpu->partitions / gpu->granule;
-   unsigned resident = (capacity / DIV_ROUND_UP(words, unit)) * gpu->partitions / warps;
-   if (!resident)
-      return false;
-   if ((resident + 1) * warps <= slots) {
-      unsigned peak = DIV_ROUND_UP((resident + 1) * warps, gpu->partitions);
-      cso->budget = (capacity / peak) * unit;
-      cso->resident_grid = cores * resident;
-   }
-   return true;
-}
-
-/* Keep a distinct link address for each image. Alternating dispatches can
- * reuse both modules without replacing code under a resident kernel. */
+/* A Vulkan pipeline owns one executable. Its launch dimensions affect
+ * placement and refill, while register pressure follows compiled code. */
 static bool
 vp_compile_image(struct vp_screen *screen, const struct vp_compiler_target *target,
                  const char *ir, struct vp_compute_image *image)
@@ -138,36 +108,6 @@ vp_compile_image(struct vp_screen *screen, const struct vp_compiler_target *targ
    }
    simple_mtx_unlock(&screen->resident_lock);
    return ok;
-}
-
-static struct vp_compute_image *
-vp_select_image(struct vp_screen *screen, struct vp_cso *cso, const uint32_t grid[3])
-{
-   /* A grid that already fits has no waiting group to hide spill traffic.
-    * Compare without multiplying three potentially large dimensions. */
-   if (!cso->budget || (uint64_t)grid[0] * grid[1] <= cso->resident_grid / grid[2])
-      return &cso->normal;
-
-   if (!cso->compact.data) {
-      struct vp_compiler_target target = screen->target;
-      target.max_words = cso->budget;
-      if (!vp_compile_image(screen, &target, cso->ir, &cso->compact))
-         return NULL;
-      vp_free_ir(cso->ir);
-      cso->ir = NULL;
-      unsigned words = vp_image_registers(&cso->compact);
-      if (!words)
-         return NULL;
-      /* Account for the packaged image, not just allocator intent.
-       * Decline a larger upload or a variant with no residency gain. */
-      if (words > cso->budget || cso->compact.size > cso->normal.size) {
-         cso->budget = 0;
-         vp_release_image(&cso->compact);
-         cso->compact = (struct vp_compute_image){0};
-         return &cso->normal;
-      }
-   }
-   return &cso->compact;
 }
 
 static void *create_compute_state(struct pipe_context *pipe,
@@ -192,19 +132,11 @@ static void *create_compute_state(struct pipe_context *pipe,
    bool ok = vp_nir_to_llvm(&screen->target, nir, &ir, NULL, NULL, 1, 0);
    cso->scratch_size = nir->scratch_size;
    if (ok)
-      ok = vp_compile_image(screen, &screen->target, ir, &cso->normal);
-   if (ok && screen->target.partitions && screen->target.xlen == 32 &&
-       !cso->lmem_size && strstr(ir, "\"vortex-rt-pipeline\"")) {
-      ok = vp_raygen_budget(cso, screen, nir->info.workgroup_size[0]);
-      if (ok && cso->budget) {
-         cso->ir = ir;
-         ir = NULL;
-      }
-   }
+      ok = vp_compile_image(screen, &screen->target, ir, &cso->image);
    vp_free_ir(ir);
    ralloc_free(nir);
    if (!ok) {
-      vp_release_image(&cso->normal);
+      vp_release_image(&cso->image);
       free(cso);
       return NULL;
    }
@@ -225,9 +157,7 @@ static void delete_compute_state(struct pipe_context *pipe, void *state)
       return;
    if (ctx->cur_cso == cso)
       ctx->cur_cso = NULL;
-   vp_free_ir(cso->ir);
-   vp_release_image(&cso->normal);
-   vp_release_image(&cso->compact);
+   vp_release_image(&cso->image);
    free(cso);
 }
 
@@ -284,11 +214,7 @@ static void launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *
       pipe_buffer_read(pipe, info->indirect, info->indirect_offset, sizeof(grid), grid);
    if (!grid[0] || !grid[1] || !grid[2])
       return;
-   struct vp_compute_image *image = vp_select_image(screen, cso, grid);
-   if (!image) {
-      mesa_loge("vortexpipe: raygen image compilation failed");
-      abort();
-   }
+   struct vp_compute_image *image = &cso->image;
    const uint8_t pending = ctx->transfer_pending &
       (VP_FETCH_AFTER_TRANSFER | (info->raygen ? VP_FIRST_RAYGEN : 0u));
    if (pending) {

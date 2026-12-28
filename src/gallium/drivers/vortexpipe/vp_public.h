@@ -13,6 +13,14 @@ extern "C" {
 struct pipe_screen;
 struct sw_winsys;
 
+#ifdef VP_HACKRTCORE
+#include <stdbool.h>
+struct pipe_memory_allocation;
+bool vp_separate_host_memory(struct pipe_screen *screen);
+void vp_bind_host_uniform(struct pipe_screen *screen, struct pipe_memory_allocation *allocation);
+bool vp_submit_host_uniforms(struct pipe_screen *screen);
+#endif
+
 struct pipe_screen *
 vortexpipe_create_screen(struct sw_winsys *winsys);
 

@@ -73,43 +73,30 @@ read_blob(const char *path, size_t *out_size)
    return buf;
 }
 
-/* Use the requested shader target when supplied. A standalone driver can
- * discover it from the device; an explicit target must agree with that device. */
+/* Use the device capabilities for execution geometry and the calibrated
+ * allocation limits for register budgeting. */
 bool
 vp_init_compiler_target(struct vp_compiler_target *gpu, unsigned device_warp, unsigned device_xlen)
 {
-   const char *width = getenv("VX_CFG_NUM_THREADS");
-   const char *bits = getenv("MESA_VORTEX_XLEN");
-   char *end;
-   unsigned long warp = width ? strtoul(width, &end, 10) : device_warp;
-   if ((width && (*width < '0' || *width > '9' || *end)) ||
-       warp != device_warp || !warp || warp > 32 || (warp & (warp - 1))) {
-      mesa_loge("vortexpipe: invalid or incompatible warp width (requested %s, device %u)",
-                width ? width : "auto", device_warp);
+   if (!device_warp || device_warp > 32 || (device_warp & (device_warp - 1)) ||
+       (device_xlen != 32 && device_xlen != 64)) {
+      mesa_loge("vortexpipe: invalid device warp width or XLEN");
       return false;
    }
-   unsigned long xlen = bits ? strtoul(bits, &end, 10) : device_xlen;
-   if ((bits && (*bits < '0' || *bits > '9' || *end)) ||
-       xlen != device_xlen || (xlen != 32 && xlen != 64)) {
-      mesa_loge("vortexpipe: invalid or incompatible XLEN (requested %s, device %u)",
-                bits ? bits : "auto", device_xlen);
+   *gpu = (struct vp_compiler_target){ .warp_size = device_warp, .xlen = device_xlen };
+#ifdef VP_HACKRTCORE
+   const char *redux = getenv("HACKRTCORE_ISA_WARP_REDUCE");
+   if (!redux || (strcmp(redux, "0") && strcmp(redux, "1"))) {
+      mesa_loge("vortexpipe: missing or invalid warp reduction capability");
       return false;
    }
-   *gpu = (struct vp_compiler_target){ .warp_size = warp, .xlen = xlen };
-   const char *redux = getenv("HACKRTCORE_NATIVE_WARP_REDUX");
-   gpu->native_redux = redux && strcmp(redux, "1") == 0;
-   /* Without a known partition count, omit the entire extension budget.
-    * LLVM then uses its normal architectural registers and spills. */
-   if (!getenv("VX_CFG_REGISTER_PARTITION_COUNT"))
-      return true;
+   gpu->native_redux = *redux == '1';
    const struct { unsigned *dst; const char *key; } fields[] = {
 #define VP_RESOURCE(field, key, option) { &gpu->field, #key },
 #include "vp_register_resources.def"
 #undef VP_RESOURCE
    };
    for (unsigned i = 0; i < ARRAY_SIZE(fields); ++i) {
-      if (fields[i].dst == &gpu->warp_size)
-         continue;
       const char *s = getenv(fields[i].key);
       char *end;
       unsigned long n = s ? strtoul(s, &end, 10) : 0;
@@ -119,6 +106,7 @@ vp_init_compiler_target(struct vp_compiler_target *gpu, unsigned device_warp, un
       }
       *fields[i].dst = n;
    }
+#endif
    return true;
 }
 
@@ -222,6 +210,7 @@ vp_compile_vxbin(const struct vp_compiler_target *gpu, const char *llvm_ir, unsi
    }
    if (gpu->partitions) {
       const struct { const char *option; unsigned value; } options[] = {
+         { "vortex-warp-size", gpu->warp_size },
 #define VP_RESOURCE(field, key, option) { option, gpu->field },
 #include "vp_register_resources.def"
 #undef VP_RESOURCE

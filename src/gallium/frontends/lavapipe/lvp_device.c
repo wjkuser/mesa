@@ -22,6 +22,9 @@
  */
 
 #include "lvp_private.h"
+#ifdef VP_HACKRTCORE
+#include "../../drivers/vortexpipe/vp_public.h"
+#endif
 #include "lvp_conv.h"
 #include "lvp_acceleration_structure.h"
 
@@ -1670,6 +1673,21 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties(
    };
    if (sizeof(void*) > sizeof(uint32_t))
       pMemoryProperties->memoryHeaps[0].size = total_size;
+#ifdef VP_HACKRTCORE
+   LVP_FROM_HANDLE(lvp_physical_device, physical, physicalDevice);
+   if (vp_separate_host_memory(physical->pscreen)) {
+      /* Keep device, host and mappable-device allocations distinct. */
+      pMemoryProperties->memoryHeapCount = 2;
+      pMemoryProperties->memoryHeaps[1] = (VkMemoryHeap) { .size = total_size };
+      pMemoryProperties->memoryTypeCount = 3;
+      pMemoryProperties->memoryTypes[2] = pMemoryProperties->memoryTypes[0];
+      pMemoryProperties->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      pMemoryProperties->memoryTypes[1] = (VkMemoryType) {
+         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+         .heapIndex = 1,
+      };
+   }
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties2(
@@ -1688,7 +1706,20 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties2(
       }
       memset(&props->heapBudget[1], 0, sizeof(props->heapBudget[0]) * (VK_MAX_MEMORY_HEAPS - 1));
       memset(&props->heapUsage[1], 0, sizeof(props->heapUsage[0]) * (VK_MAX_MEMORY_HEAPS - 1));
+      if (pMemoryProperties->memoryProperties.memoryHeapCount > 1)
+         props->heapBudget[1] = pMemoryProperties->memoryProperties.memoryHeaps[1].size;
    }
+}
+
+static uint32_t
+lvp_buffer_memory_types(VkDevice handle)
+{
+#ifdef VP_HACKRTCORE
+   LVP_FROM_HANDLE(lvp_device, device, handle);
+   if (vp_separate_host_memory(device->pscreen))
+      return 0x7;
+#endif
+   return 1;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1700,7 +1731,7 @@ lvp_GetMemoryHostPointerPropertiesEXT(
 {
    switch (handleType) {
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: {
-      pMemoryHostPointerProperties->memoryTypeBits = 1;
+      pMemoryHostPointerProperties->memoryTypeBits = lvp_buffer_memory_types(_device);
       return VK_SUCCESS;
    }
    default:
@@ -1776,6 +1807,13 @@ lvp_queue_submit(struct vk_queue *vk_queue,
 
       lvp_image_bind_sparse(queue->device, queue, bind);
    }
+
+#ifdef VP_HACKRTCORE
+   if (submit->command_buffer_count && !vp_submit_host_uniforms(queue->device->pscreen)) {
+      simple_mtx_unlock(&queue->lock);
+      return vk_error(queue->device, VK_ERROR_DEVICE_LOST);
+   }
+#endif
 
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct lvp_cmd_buffer *cmd_buffer =
@@ -2269,7 +2307,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceBufferMemoryRequirements(
     const VkDeviceBufferMemoryRequirements*     pInfo,
     VkMemoryRequirements2*                      pMemoryRequirements)
 {
-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
+   pMemoryRequirements->memoryRequirements.memoryTypeBits = lvp_buffer_memory_types(_device);
    pMemoryRequirements->memoryRequirements.alignment = 64;
 
    if (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
@@ -2324,10 +2362,8 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetBufferMemoryRequirements(
     *    supported memory type for the resource. The bit `1<<i` is set if and
     *    only if the memory type `i` in the VkPhysicalDeviceMemoryProperties
     *    structure for the physical device is supported.
-    *
-    * We support exactly one memory type.
     */
-   pMemoryRequirements->memoryTypeBits = 1;
+   pMemoryRequirements->memoryTypeBits = lvp_buffer_memory_types(device);
 
    pMemoryRequirements->size = buffer->total_size;
 }
@@ -2407,6 +2443,11 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_BindBufferMemory2(VkDevice _device,
       LVP_FROM_HANDLE(lvp_buffer, buffer, pBindInfos[i].buffer);
       VkBindMemoryStatusKHR *status = (void*)vk_find_struct_const(&pBindInfos[i], BIND_MEMORY_STATUS_KHR);
 
+#ifdef VP_HACKRTCORE
+      if (mem->memory_type == LVP_DEVICE_MEMORY_TYPE_DEFAULT && mem->type_index == 1 &&
+          (buffer->vk.usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))
+         vp_bind_host_uniform(device->pscreen, mem->pmem);
+#endif
       buffer->mem = mem;
       buffer->map = (char*)mem->map + pBindInfos[i].memoryOffset;
       buffer->offset = pBindInfos[i].memoryOffset;

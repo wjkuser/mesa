@@ -2381,9 +2381,10 @@ unchanged_slot(nir_def *value, nir_def *entry, unsigned id, struct set *seen)
 
 /* Lift invariant saves out of a suspension loop when it owns its frame
  * throughout the loop. Other calls may alias a single-site slot. */
-static void
+static bool
 lift_trace_stores(nir_function_impl *impl)
 {
+   bool progress = false;
    nir_metadata_require(impl, nir_metadata_dominance);
    struct set *seen = _mesa_pointer_set_create(NULL);
    nir_foreach_block(block, impl) {
@@ -2439,10 +2440,12 @@ lift_trace_stores(nir_function_impl *impl)
          if (same) {
             nir_src_rewrite(&store->src[0], initial);
             nir_instr_move(nir_after_block_before_jump(pre), ins);
+            progress = true;
          }
       }
    }
    _mesa_set_destroy(seen, NULL);
+   return progress;
 }
 
 /* A continuation loop often carries the same saved value through every
@@ -2453,7 +2456,9 @@ same_trace_word(nir_intrinsic_instr *mem, nir_intrinsic_instr *load)
 {
    return nir_intrinsic_value_id(mem) == nir_intrinsic_value_id(load) &&
           nir_intrinsic_base(mem) == nir_intrinsic_base(load) &&
-          mem->num_components == load->num_components;
+          mem->num_components == load->num_components &&
+          (mem->intrinsic == nir_intrinsic_store_stack ?
+             mem->src[0].ssa->bit_size : mem->def.bit_size) == load->def.bit_size;
 }
 
 static bool
@@ -2503,6 +2508,37 @@ only_forwarded(nir_def *value, nir_def *header, nir_intrinsic_instr *load,
    return true;
 }
 
+/* A lifted save establishes the same invariant as an entry load. Match
+ * the full saved range to a real fill in the loop. A stack word can be
+ * shared by different values at different call sites. */
+static nir_intrinsic_instr *
+saved_trace_word(nir_cf_node *loop, nir_block *pre, nir_def *initial,
+                 nir_instr **origin)
+{
+   nir_foreach_instr_reverse(ins, pre) {
+      if (ins->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *save = nir_instr_as_intrinsic(ins);
+      if (save->intrinsic != nir_intrinsic_store_stack ||
+          save->src[0].ssa != initial ||
+          nir_intrinsic_write_mask(save) != BITFIELD_MASK(save->num_components))
+         continue;
+      nir_foreach_block_in_cf_node(block, loop) {
+         nir_foreach_instr(cur, block) {
+            if (cur->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *fill = nir_instr_as_intrinsic(cur);
+            if (fill->intrinsic == nir_intrinsic_load_stack &&
+                same_trace_word(save, fill)) {
+               *origin = ins;
+               return fill;
+            }
+         }
+      }
+   }
+   return NULL;
+}
+
 static void
 defer_trace_reloads(nir_shader *shader)
 {
@@ -2517,13 +2553,15 @@ defer_trace_reloads(nir_shader *shader)
       nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(loop));
       nir_block *exit = nir_cf_node_as_block(nir_cf_node_next(loop));
       nir_foreach_phi(phi, block) {
-         nir_instr *entry = nir_phi_get_src_from_block(phi, pre)->src.ssa->parent_instr;
-         if (entry->type != nir_instr_type_intrinsic || !nir_block_is_reachable(pre))
+         if (!nir_block_is_reachable(pre))
             continue;
-         nir_intrinsic_instr *load = nir_instr_as_intrinsic(entry);
-         /* Stores on intervening paths could have replaced this value. */
-         if (load->intrinsic != nir_intrinsic_load_stack ||
-             !trace_loop_slot(loop, load))
+         nir_def *initial = nir_phi_get_src_from_block(phi, pre)->src.ssa;
+         nir_instr *entry = initial->parent_instr;
+         nir_intrinsic_instr *load = entry->type == nir_instr_type_intrinsic ?
+                                     nir_instr_as_intrinsic(entry) : NULL;
+         if (!load || load->intrinsic != nir_intrinsic_load_stack)
+            load = saved_trace_word(loop, pre, initial, &entry);
+         if (!load || !trace_loop_slot(loop, load))
             continue;
 
          /* A straight-line path to the loop, with no intervening stores. */
@@ -2551,7 +2589,7 @@ defer_trace_reloads(nir_shader *shader)
             continue;
          _mesa_set_clear(seen, NULL);
          nir_foreach_phi_src(src, phi) {
-            if (!only_forwarded(src->src.ssa, &phi->def, load, seen)) {
+            if (src->pred != pre && !only_forwarded(src->src.ssa, &phi->def, load, seen)) {
                stable = false;
                break;
             }
@@ -2567,7 +2605,7 @@ defer_trace_reloads(nir_shader *shader)
             if (!nir_block_dominates(exit, use))
                continue;
             if (!late) {
-               late = nir_instr_clone(shader, entry);
+               late = nir_instr_clone(shader, &load->instr);
                nir_instr_insert(nir_before_block_after_phis(exit), late);
             }
             nir_src_rewrite(src, &nir_instr_as_intrinsic(late)->def);
@@ -2594,7 +2632,10 @@ nir_preserve_trace_locals(nir_shader *shader,
       return 0;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   lift_trace_stores(impl);
+   /* Inner and outer loops can carry the same frame word. Each
+    * successful lift moves a store across at least one loop boundary. */
+   while (lift_trace_stores(impl))
+      ;
    defer_trace_reloads(shader);
 
    unsigned bytes = 0;

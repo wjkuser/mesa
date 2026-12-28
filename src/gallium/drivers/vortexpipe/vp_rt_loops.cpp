@@ -9,6 +9,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -105,12 +106,139 @@ has_separate_bodies(Loop *loop, const DominatorTree &dom)
    return true;
 }
 
+/* Follow the local producer chain of an address or branch predicate. Loads
+ * that already execute before a split may overlap, even when the texture
+ * instruction itself runs in just one of the successor masks. */
+static void
+local_loads(Value *root, BasicBlock &block, SmallPtrSetImpl<LoadInst *> &loads)
+{
+   SmallVector<Value *, 16> work{root};
+   SmallPtrSet<Value *, 16> visited;
+   while (!work.empty()) {
+      auto *inst = dyn_cast<Instruction>(work.pop_back_val());
+      if (!inst || inst->getParent() != &block || !visited.insert(inst).second)
+         continue;
+      if (auto *load = dyn_cast<LoadInst>(inst)) {
+         if (load->isSimple() && !load->getPointerAddressSpace())
+            loads.insert(load);
+         continue;
+      }
+      if (isa<PHINode, CallBase>(inst))
+         continue;
+      for (Value *input : inst->operands())
+         work.push_back(input);
+   }
+}
+
+/* Keep the launch of coordinate loads independent of the descriptor
+ * decision. A compiler memory clobber preserves their original control
+ * dependence through IR and machine sinking. It emits no GPU instruction,
+ * waits for no load, and introduces no speculative memory accesses. */
+static void
+preserve_texture_loads(Function &kernel)
+{
+   for (BasicBlock &block : kernel) {
+      auto *br = dyn_cast<BranchInst>(block.getTerminator());
+      if (!br || !br->isConditional())
+         continue;
+      SmallPtrSet<LoadInst *, 4> predicate;
+      local_loads(br->getCondition(), block, predicate);
+      if (predicate.empty())
+         continue;
+      SmallPtrSet<LoadInst *, 8> coords;
+      for (auto *edge : successors(&block)) {
+         if (edge->getSinglePredecessor() != &block)
+            continue;
+         for (auto &i : *edge) {
+            auto *tex = dyn_cast<CallInst>(&i);
+            if (!tex || !tex->isInlineAsm())
+               continue;
+            auto *code = cast<InlineAsm>(tex->getCalledOperand());
+            if (!StringRef(code->getAsmString()).starts_with("vx_tex_lz ") || tex->arg_size() != 3)
+               continue;
+            for (unsigned arg : {1u, 2u}) {
+               auto *coord = tex->getArgOperand(arg);
+               if (auto *cast = dyn_cast<BitCastInst>(coord))
+                  coord = cast->getOperand(0);
+               local_loads(coord, block, coords);
+            }
+         }
+      }
+      if (llvm::none_of(coords, [&](LoadInst *l) { return !predicate.contains(l); }))
+         continue;
+      IRBuilder<> b(br);
+      auto *type = FunctionType::get(b.getVoidTy(), false);
+      b.CreateCall(InlineAsm::get(type, "", "~{memory}", true));
+   }
+}
+
+/* Keep independent continuation reloads together on the loop back edge.
+ * Native traces issue the next ray's coordinates alongside the counter
+ * reload, before testing the new depth. Sinking them through the loop
+ * header creates another dependent load round on every surviving ray.
+ * Only constrain the compiler. Never hoist memory ops or widen a mask. */
+static bool
+uses_frame_word(Value *value, const Loop &loop, Value *frame)
+{
+   SmallVector<Value *, 16> work{value};
+   SmallPtrSet<Instruction *, 16> visited;
+   while (!work.empty()) {
+      auto *i = dyn_cast<Instruction>(work.pop_back_val());
+      if (!i || !loop.contains(i) || !visited.insert(i).second)
+         continue;
+      if (auto *load = dyn_cast<LoadInst>(i)) {
+         if (!load->isSimple() || load->getPointerAddressSpace())
+            continue;
+         int64_t offset;
+         auto *base = GetPointerBaseWithConstantOffset(
+            load->getPointerOperand(), offset, i->getDataLayout());
+         auto *address = dyn_cast<IntToPtrInst>(base);
+         if (address && address->getOperand(0) == frame)
+            return true;
+         continue;
+      }
+      if (isa<PHINode, CallBase>(i))
+         continue;
+      for (Value *arg : i->operands())
+         work.push_back(arg);
+   }
+   return false;
+}
+
+static void
+preserve_resume_loads(Loop *loop, Value *frame)
+{
+   auto *br = dyn_cast<BranchInst>(loop->getHeader()->getTerminator());
+   auto *back = loop->getLoopLatch();
+   if (!back || !br || !br->isConditional() || !loop->isLoopExiting(loop->getHeader()))
+      return;
+   auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+   if (!cmp)
+      return;
+   bool counter = false, data = false;
+   for (PHINode &phi : loop->getHeader()->phis()) {
+      bool tested = cmp->getOperand(0) == &phi || cmp->getOperand(1) == &phi;
+      if ((tested ? counter : data) || !uses_frame_word(phi.getIncomingValueForBlock(back), *loop, frame))
+         continue;
+      if (tested)
+         counter = true;
+      else
+         data = true;
+   }
+   if (counter && data) {
+      IRBuilder<> b(back->getTerminator());
+      auto *type = FunctionType::get(b.getVoidTy(), false);
+      b.CreateCall(InlineAsm::get(type, "", "~{memory}", true));
+   }
+}
+
 extern "C" void
-vp_lower_rt_resume_loops(LLVMModuleRef module)
+vp_lower_rt_resume_loops(LLVMModuleRef module, LLVMValueRef frame)
 {
    Function *kernel = unwrap(module)->getFunction("kernel_main");
    if (!kernel || kernel->isDeclaration())
       return;
+   preserve_texture_loads(*kernel);
    LoopAnalysisManager loops;
    FunctionAnalysisManager functions;
    CGSCCAnalysisManager sccs;
@@ -123,6 +251,9 @@ vp_lower_rt_resume_loops(LLVMModuleRef module)
    passes.crossRegisterProxies(loops, functions, sccs, modules);
 
    auto initial = functions.getResult<LoopAnalysis>(*kernel).getLoopsInPreorder();
+   if (frame)
+      for (Loop *loop : initial)
+         preserve_resume_loads(loop, unwrap(frame));
    if (llvm::none_of(initial, has_entry_selector))
       return;
    FunctionPassManager canonicalize;

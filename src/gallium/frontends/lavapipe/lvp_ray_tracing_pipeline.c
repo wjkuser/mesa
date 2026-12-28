@@ -2403,23 +2403,28 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
    nir_def *is_hit = nir_load_var(b, state->traversal.hit);
    nir_def *hits = nir_ballot(b, 1, 32, is_hit);
    nir_def *misses = nir_ballot(b, 1, 32, nir_inot(b, is_hit));
-   nir_def *choose_hit = nir_ior(b, nir_ieq_imm(b, misses, 0),
-      nir_iand(b, nir_ine_imm(b, hits, 0),
-         nir_uge(b, nir_bit_count(b, misses), nir_bit_count(b, hits))));
+   nir_def *one_class = nir_ior(b, nir_ieq_imm(b, hits, 0),
+                                nir_ieq_imm(b, misses, 0));
+   /* Uniform results require no ranking. Count active lanes only for
+    * divergent results, retaining hit-first dispatch on equal populations. */
+   nir_push_if(b, nir_inot(b, one_class));
+   nir_def *ordered = nir_uge(b, nir_bit_count(b, misses), nir_bit_count(b, hits));
+   nir_push_else(b, NULL);
+   nir_def *hit_only = nir_ine_imm(b, hits, 0);
+   nir_pop_if(b, NULL);
+   nir_def *choose_hit = nir_if_phi(b, ordered, hit_only);
+   nir_def *pending = nir_load_var(b, pending_shader);
    nir_variable *turn = nir_local_variable_create(
       b->impl, glsl_bool_type(), "dispatch_hit");
    nir_store_var(b, turn, choose_hit, 1);
    nir_push_loop(b);
-   nir_def *pending = nir_load_var(b, pending_shader);
    nir_def *dispatch_hit = nir_load_var(b, turn);
    nir_store_var(b, turn, nir_inot(b, dispatch_hit), 1);
    nir_def *selected = nir_bcsel(b, nir_ieq(b, is_hit, dispatch_hit),
                                   pending, nir_imm_int(b, UINT32_MAX));
-   /* The empty target participates in the same selection as real stages. */
-   nir_push_if(b, nir_ieq_imm(b, selected, 0));
-   nir_store_var(b, pending_shader, nir_imm_int(b, UINT32_MAX), 1);
-   nir_push_else(b, NULL);
-   unsigned branches = 1;
+   /* Handle zero is reserved for a null shader.
+    * Each invocation has exactly one selected pass and at most one match. */
+   unsigned branches = 0;
    for (uint32_t i = 0; i < compiler->pipeline->rt.group_count; i++) {
       struct lvp_ray_tracing_group *group = compiler->pipeline->rt.groups + i;
       if (group->recursive_index == VK_SHADER_UNUSED_KHR)
@@ -2430,7 +2435,6 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
          continue;
       nir_push_if(b, nir_ieq_imm(b, selected, group->handle.index));
       lvp_call_ray_tracing_stage(b, compiler, stage);
-      nir_store_var(b, pending_shader, nir_imm_int(b, UINT32_MAX), 1);
       nir_push_else(b, NULL);
       branches++;
    }
@@ -2440,8 +2444,6 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
     * Select both classes in their measured order. A single-class warp
     * finishes in one pass. The second class always finishes in two.
     * No subgroup vote across diverging continuation iterations. */
-   nir_def *one_class = nir_ior(b, nir_ieq_imm(b, hits, 0),
-                                nir_ieq_imm(b, misses, 0));
    nir_break_if(b, nir_ior(b, one_class, nir_ine(b, dispatch_hit, choose_hit)));
    nir_pop_loop(b, NULL);
 #else
@@ -2990,7 +2992,7 @@ lvp_prepare_continuation_predicates(nir_shader *shader)
 static unsigned
 raygen_layout(struct lvp_pipeline *pipeline)
 {
-   const char *p = getenv("HACKRTCORE_RAYGEN_LAYOUT");
+   const char *p = getenv("HACKRTCORE_DISPATCH_RAYGEN_LAYOUT");
    if (!p)
       return 0;
    char *end;
@@ -3168,10 +3170,10 @@ static bool
 lvp_trace_loop_policy(struct lvp_device *device, bool *suspend)
 {
    const struct vk_app_info *app = &device->instance->vk.app_info;
-   const char *application = getenv("HACKRTCORE_TRACE_APPLICATION");
-   const char *engine = getenv("HACKRTCORE_TRACE_ENGINE");
-   const char *versions = getenv("HACKRTCORE_TRACE_VERSIONS");
-   const char *loop = getenv("HACKRTCORE_TRACE_LOOP");
+   const char *application = getenv("HACKRTCORE_COMPILER_APPLICATION");
+   const char *engine = getenv("HACKRTCORE_COMPILER_ENGINE");
+   const char *versions = getenv("HACKRTCORE_COMPILER_VERSIONS");
+   const char *loop = getenv("HACKRTCORE_COMPILER_TRACE_LOOP");
    char expected[40];
    snprintf(expected, sizeof(expected), "%u/%u/%u", app->app_version,
             app->engine_version, app->api_version);
@@ -3242,7 +3244,7 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
       nir_shader *stage = pipeline->rt.stages[i]->nir;
       has_callable |= stage->info.stage == MESA_SHADER_CALLABLE;
       if (stage->info.stage == MESA_SHADER_INTERSECTION) {
-         const char *width = getenv("HACKRTCORE_TRACE_LEAF_GROUP");
+         const char *width = getenv("HACKRTCORE_COMPILER_TRACE_GROUP_LEAVES");
          if (!width || width[0] < '1' || width[0] > '3' || width[1]) {
             mesa_loge("Missing or invalid compiler trace leaf group");
             abort();
@@ -3278,7 +3280,7 @@ lvp_compile_ray_tracing_pipeline(struct lvp_pipeline *pipeline,
    }
    bool leaf_raygen = compiler.unified_calls && !has_callable;
    bool suspend_loops = false;
-   const char *merged = getenv("HACKRTCORE_TRACE_MERGED_INPUTS");
+   const char *merged = getenv("HACKRTCORE_COMPILER_TRACE_MERGED_INPUTS");
    if (!merged || (strcmp(merged, "spill") && strcmp(merged, "recompute"))) {
       mesa_loge("Missing or invalid ray input continuation policy");
       abort();

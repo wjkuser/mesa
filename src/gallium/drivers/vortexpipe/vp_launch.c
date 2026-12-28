@@ -137,7 +137,8 @@ vp_as_evict(struct pipe_screen *screen, uintptr_t base, uint64_t size)
  * below. Eviction and replacement remove the key with that allocation. */
 uint64_t
 vp_as_cached_blas(struct vp_as_ctx *c, const void *source,
-                  const blake3_hash key, uint32_t *size)
+                  const blake3_hash key, uint32_t *size,
+                  uint8_t *root, uint32_t root_size)
 {
    if (!vp_as_reserve(c))
       return 0;
@@ -152,6 +153,8 @@ vp_as_cached_blas(struct vp_as_ctx *c, const void *source,
          c->bufs[c->n_bufs++] = e->buffer;
          address = e->address;
          *size = e->size;
+         if (root_size && root_size <= e->size)
+            memcpy(root, e->bytes, root_size);
       }
       break;
    }

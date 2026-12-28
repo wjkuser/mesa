@@ -7129,11 +7129,11 @@ allocated_trace_spill:
        nir->info.stage == MESA_SHADER_COMPUTE) {
       /* The native compiler may open a fieldless RT session before any
        * lane can exit. Its discarded read has no shader destination. */
-      const char *interval = getenv("HACKRTCORE_RTU_DISCARD_CYCLES_PER_RAY");
-      if (!interval) {
+      const char *entry = getenv("HACKRTCORE_COMPILER_QUERY_FIELDLESS");
+      if (!entry || (strcmp(entry, "0") && strcmp(entry, "1"))) {
          mesa_loge("vortexpipe: missing query entry policy");
          t.ok = false;
-      } else if (strcmp(interval, "0")) {
+      } else if (!strcmp(entry, "1")) {
          LLVMPositionBuilderBefore(t.b, LLVMGetFirstInstruction(t.entry));
          LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(t.ctx), NULL, 0, false);
          char code[] = ".insn r 43, 7, 16, x0, x0, x0";
@@ -7147,7 +7147,7 @@ allocated_trace_spill:
       const char *attr = "vortex-rt-pipeline";
       LLVMAddAttributeAtIndex(kfn, LLVMAttributeFunctionIndex,
          LLVMCreateStringAttribute(t.ctx, attr, strlen(attr), "", 0));
-      vp_lower_rt_resume_loops(t.mod);
+      vp_lower_rt_resume_loops(t.mod, t.scratch_base);
    }
 #endif
    bool ok = t.ok &&
